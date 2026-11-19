@@ -1,0 +1,59 @@
+# Self-hosted Circle: the gateway and one agent container, two separate services.
+# The agent dials out to the gateway over the compose network and publishes no port;
+# only the gateway's client entry is published (to loopback; expose it the way you prefer).
+#
+#   cp .env.example .env        # put the model key(s) in .env
+#   docker compose up -d
+#   docker compose logs gateway # the first start prints a one-time setup code
+name: circle
+
+services:
+  gateway:
+    build: .
+    image: circle-gateway:dev
+    restart: unless-stopped
+    environment:
+      CIRCLE_MODEL: ${CIRCLE_MODEL:-deepseek/deepseek-flash}
+      # Generated on first start; the agent reads it from the shared volume.
+      GATEWAY_AGENT_TOKEN_FILE: /run/circle-agent/token
+      # Optional: a Google OAuth client (Desktop app type) enables the Gmail connector.
+      # Put the JSON from Google Cloud Console at ./secrets/google-oauth-client.json (see README).
+      GATEWAY_GOOGLE_OAUTH_CLIENT_FILE: /run/circle-secrets/google-oauth-client.json
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    volumes:
+      - gateway-data:/data
+      - agent-credential:/run/circle-agent
+      - ./secrets:/run/circle-secrets:ro
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  agent:
+    image: ${CIRCLE_AGENT_IMAGE:-circle-agent:dev}   # built from circle-agent
+    restart: unless-stopped
+    init: false              # tini is already the entrypoint
+    depends_on: [gateway]
+    # Model keys go to the agent only; the gateway never sees them.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CIRCLE_GATEWAY_URL: ws://gateway:8081/v1/agent
+      CIRCLE_AGENT_TOKEN_FILE: /run/circle-agent/token
+      CIRCLE_AGENT_HOST: 127.0.0.1   # /healthz for the image's healthcheck only
+    volumes:
+      - agent-data:/data             # dsh sessions and storages, agent home
+      - agent-workspace:/workspace   # the agent's working folder
+      - agent-credential:/run/circle-agent:ro
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2g
+
+volumes:
+  gateway-data:
+  agent-data:
+  agent-workspace:
+  agent-credential:

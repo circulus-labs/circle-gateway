@@ -1,0 +1,27 @@
+{
+  "name": "@circle/gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Circle gateway: accepts agent containers that dial in, translates dsh's SDK protocol into the Circle client protocol, syncs devices.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "./dist/gateway.js",
+  "types": "./dist/gateway.d.ts",
+  "bin": {
+    "circle-gateway": "./dist/bin.js",
+    "circle-chat": "./dist/chat.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test --test-timeout=30000 --test-force-exit \"test/*.test.js\""
+  },
+  "dependencies": {
+    "@circle/protocol": "workspace:*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^7.0.2"
+  }
+}

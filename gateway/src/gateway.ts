@@ -1,0 +1,392 @@
+// circle-gateway, single-user mode: two entry points on two ports.
+//
+//   client entry (public)     GET /v1/info · POST /v1/pair · GET/DELETE /v1/devices · GET /v1/history
+//                             GET /v1/connectors · POST /v1/connectors/:id/connect · DELETE /v1/connectors/:id
+//                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
+//                             GET /v1/oauth/callback (the browser, back from the provider)
+//                             WS /v1/client (Circle client protocol) · GET /healthz
+//   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
+//                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
+//
+// Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { Duplex } from 'node:stream'
+import { WebSocketServer, type WebSocket } from 'ws'
+import {
+  PROTOCOL_VERSION,
+  WS_AUTH_PREFIX,
+  WS_SUBPROTOCOL,
+  parseClientMessage,
+  type HistoryResponse,
+  type ConnectResponse,
+  type ToolPolicyRequest,
+  type ConnectorsResponse,
+  type InfoResponse,
+  type PairResponse,
+  type ServerMessage,
+} from '@circle/protocol'
+import { AgentCloseCodes } from './agent-link.js'
+import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
+import { Conversation, type ClientPeer } from './conversation.js'
+import { hashSecret, Store } from './store.js'
+
+export interface GatewayOptions {
+  store: Store
+  /** Plain-text agent credential; only its hash is compared. */
+  agentToken: string
+  model: string
+  cwd: string
+  sessionId: string
+  client: { host: string; port: number }
+  agent: { host: string; port: number }
+  version: string
+  /** OAuth apps and grants; defaults to none configured. */
+  connectors?: Connectors
+  /**
+   * Base URL browsers use to reach the client entry, for OAuth redirects. Defaults to the
+   * Host the client called `connect` with, which is right when the browser runs on that machine.
+   */
+  publicUrl?: string
+  keepaliveMs?: number
+  log?: (line: string) => void
+}
+
+const MAX_BODY = 16 * 1024
+const PAIR_FAILURE_LIMIT = 10
+const PAIR_FAILURE_WINDOW_MS = 10 * 60_000
+
+export class Gateway {
+  readonly conversation: Conversation
+  readonly connectors: Connectors
+  private readonly store: Store
+  private readonly log: (line: string) => void
+  private readonly agentTokenHash: Buffer
+  private clientServer: Server | undefined
+  private agentServer: Server | undefined
+  private readonly clientWss: WebSocketServer
+  private readonly agentWss: WebSocketServer
+  private pairFailures: number[] = []
+
+  constructor(private readonly options: GatewayOptions) {
+    this.store = options.store
+    this.log = options.log ?? (() => {})
+    this.agentTokenHash = Buffer.from(hashSecret(options.agentToken), 'hex')
+    this.connectors = options.connectors ?? new Connectors({ store: options.store, key: randomBytes(32), log: this.log })
+    this.conversation = new Conversation({
+      store: options.store,
+      model: options.model,
+      cwd: options.cwd,
+      sessionId: options.sessionId,
+      keepaliveMs: options.keepaliveMs ?? 30_000,
+      log: this.log,
+    })
+    this.clientWss = new WebSocketServer({
+      noServer: true,
+      maxPayload: 4 * 1024 * 1024,
+      handleProtocols: protocols => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
+    })
+    this.agentWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 })
+  }
+
+  /** Starts both entry points; resolves with their base URLs. */
+  async start(): Promise<{ client: string; agent: string }> {
+    this.clientServer = createServer((req, res) => void this.onClientHttp(req, res).catch(error => this.fail(res, error)))
+    this.clientServer.on('upgrade', (req, socket, head) => this.onClientUpgrade(req, socket, head))
+    this.agentServer = createServer((req, res) => void this.onAgentHttp(req, res).catch(error => this.fail(res, error)))
+    this.agentServer.on('upgrade', (req, socket, head) => this.onAgentUpgrade(req, socket, head))
+    const client = await listen(this.clientServer, this.options.client.host, this.options.client.port)
+    const agent = await listen(this.agentServer, this.options.agent.host, this.options.agent.port)
+    return { client, agent }
+  }
+
+  async stop(): Promise<void> {
+    for (const ws of this.clientWss.clients) ws.close(1012, 'gateway restarting')
+    this.conversation.agent.close(1012, 'gateway restarting')
+    for (const ws of this.agentWss.clients) ws.terminate()
+    await Promise.all([this.clientServer, this.agentServer].map(server => new Promise<void>(resolve => (server ? server.close(() => resolve()) : resolve()))))
+    for (const server of [this.clientServer, this.agentServer]) server?.closeAllConnections()
+  }
+
+  // ------------------------------------------------------------------ agent entry
+
+  private isAgent(req: IncomingMessage): boolean {
+    const given = bearer(req)
+    return given !== undefined && timingSafeEqual(Buffer.from(hashSecret(given), 'hex'), this.agentTokenHash)
+  }
+
+  private onAgentUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (pathOf(req) !== '/v1/agent') return reject(socket, 404, 'Not Found')
+    if (!this.isAgent(req)) {
+      this.log('agent connection with a wrong credential refused')
+      return reject(socket, 401, 'Unauthorized')
+    }
+    this.agentWss.handleUpgrade(req, socket, head, ws => this.conversation.agent.attach(ws))
+  }
+
+  /** Connector access for tools running in the agent container. */
+  private async onAgentHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const route = `${req.method} ${pathOf(req)}`
+    if (route === 'GET /healthz') return json(res, 200, { ok: true, agent: this.conversation.status() })
+    if (!route.includes(' /v1/agent/')) return json(res, 404, { error: 'not found' })
+    if (!this.isAgent(req)) return json(res, 401, { error: 'unauthorized' })
+    if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
+    const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
+    if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
+    json(res, 404, { error: 'not found' })
+  }
+
+  /** Runs a connector operation, mapping ConnectorError to its status and code. */
+  private async connectorCall(res: ServerResponse, run: () => unknown): Promise<void> {
+    try {
+      json(res, 200, await run())
+    } catch (error) {
+      if (!(error instanceof ConnectorError)) throw error
+      json(res, CONNECTOR_ERROR_STATUS[error.code], { error: error.code, message: error.message })
+    }
+  }
+
+  // ------------------------------------------------------------------ client entry
+
+  private onClientUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (pathOf(req) !== '/v1/client') return reject(socket, 404, 'Not Found')
+    const token = bearer(req) ?? subprotocolToken(req)
+    const deviceId = token ? this.store.authenticateDevice(token) : undefined
+    if (!deviceId) return reject(socket, 401, 'Unauthorized')
+    this.clientWss.handleUpgrade(req, socket, head, ws => this.onClientConnection(ws, deviceId))
+  }
+
+  private onClientConnection(ws: WebSocket, deviceId: string): void {
+    const peer: ClientPeer = {
+      deviceId,
+      send: (message: ServerMessage) => {
+        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message))
+      },
+      close: (code, reason) => ws.close(code, reason),
+    }
+    this.conversation.addClient(peer)
+    let alive = true
+    ws.on('pong', () => {
+      alive = true
+    })
+    const every = this.options.keepaliveMs ?? 30_000
+    const keepalive = every > 0
+      ? setInterval(() => {
+          if (!alive) return ws.terminate()
+          alive = false
+          ws.ping()
+        }, every)
+      : undefined
+    keepalive?.unref()
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return peer.send({ type: 'error', code: 'bad_frame', message: 'send JSON text frames' })
+      const message = parseClientMessage(data.toString())
+      if ('error' in message) return peer.send({ type: 'error', code: 'bad_frame', message: message.error })
+      try {
+        this.conversation.handleClientMessage(peer, message)
+      } catch (error) {
+        this.log(`client message failed: ${(error as Error).stack ?? error}`)
+        peer.send({ type: 'error', code: 'internal', message: 'internal error' })
+      }
+    })
+    ws.on('close', () => {
+      clearInterval(keepalive)
+      this.conversation.removeClient(peer)
+    })
+  }
+
+  private async onClientHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // Clients authenticate with a bearer token, never cookies, so any origin may call the API.
+    res.setHeader('access-control-allow-origin', '*')
+    res.setHeader('access-control-allow-headers', 'authorization, content-type')
+    res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
+    if (req.method === 'OPTIONS') return void res.writeHead(204).end()
+
+    const url = new URL(req.url ?? '/', 'http://gateway')
+    const route = `${req.method} ${url.pathname}`
+
+    if (route === 'GET /healthz') return json(res, 200, { ok: true, agent: this.conversation.status() })
+    if (route === 'GET /v1/info') {
+      const info: InfoResponse = {
+        service: 'circle-gateway',
+        mode: 'single-user',
+        serverId: this.store.serverId(),
+        version: this.options.version,
+        protocol: PROTOCOL_VERSION,
+        pairing: ['setup-code'],
+      }
+      return json(res, 200, info)
+    }
+    if (route === 'POST /v1/pair') return this.onPair(req, res)
+    if (route === 'GET /v1/oauth/callback') return this.onOAuthCallback(url, res)
+
+    // Everything below needs a device credential.
+    const token = bearer(req)
+    const deviceId = token ? this.store.authenticateDevice(token) : undefined
+    if (!deviceId) return json(res, 401, { error: 'unauthorized' })
+
+    if (route === 'GET /v1/devices') return json(res, 200, { devices: this.store.listDevices(deviceId) })
+    const revoke = /^DELETE \/v1\/devices\/([\w-]+)$/.exec(route)
+    if (revoke) {
+      const id = revoke[1]!
+      if (!this.store.revokeDevice(id)) return json(res, 404, { error: 'no such device' })
+      this.log(`device ${id} revoked by ${deviceId}`)
+      this.conversation.disconnectDevice(id)
+      return json(res, 200, { ok: true })
+    }
+    if (route === 'GET /v1/connectors') {
+      const body: ConnectorsResponse = { connectors: this.connectors.list() }
+      return json(res, 200, body)
+    }
+    const connect = /^POST \/v1\/connectors\/([\w-]+)\/connect$/.exec(route)
+    if (connect) {
+      const base = (this.options.publicUrl ?? `http://${req.headers.host ?? 'localhost'}`).replace(/\/+$/, '')
+      return this.connectorCall(res, (): ConnectResponse => {
+        const started = this.connectors.begin(connect[1]!, `${base}/v1/oauth/callback`)
+        this.log(`device ${deviceId} started connecting ${connect[1]}`)
+        return started
+      })
+    }
+    const policy = /^PUT \/v1\/connectors\/([\w-]+)\/tools\/([\w-]+)$/.exec(route)
+    if (policy) {
+      let body: Partial<ToolPolicyRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<ToolPolicyRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, () => this.connectors.setPolicy(policy[1]!, policy[2]!, body?.policy))
+    }
+    const disconnect = /^DELETE \/v1\/connectors\/([\w-]+)$/.exec(route)
+    if (disconnect) {
+      return this.connectorCall(res, async () => {
+        if (!(await this.connectors.disconnect(disconnect[1]!))) throw new ConnectorError('not_connected', `${disconnect[1]} is not connected`)
+        return { ok: true }
+      })
+    }
+    if (route === 'GET /v1/history') {
+      const since = Number(url.searchParams.get('since') ?? 0)
+      const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 200), 1), 1000)
+      if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit)) return json(res, 400, { error: 'since and limit must be integers' })
+      const events = this.store.eventsSince(since, limit + 1)
+      const body: HistoryResponse = { events: events.slice(0, limit), latestSeq: this.store.latestSeq(), more: events.length > limit }
+      return json(res, 200, body)
+    }
+    json(res, 404, { error: 'not found' })
+  }
+
+  private async onPair(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const now = Date.now()
+    this.pairFailures = this.pairFailures.filter(t => now - t < PAIR_FAILURE_WINDOW_MS)
+    if (this.pairFailures.length >= PAIR_FAILURE_LIMIT) return json(res, 429, { error: 'too many failed attempts; try again later' })
+    let body: any
+    try {
+      body = JSON.parse(await readBody(req))
+    } catch {
+      return json(res, 400, { error: 'send a JSON body' })
+    }
+    const name = typeof body?.deviceName === 'string' ? body.deviceName.trim().slice(0, 100) : ''
+    if (typeof body?.setupCode !== 'string' || name === '') return json(res, 400, { error: 'setupCode and deviceName are required' })
+    const platform = typeof body.platform === 'string' ? body.platform.slice(0, 50) : undefined
+    const paired = this.store.pairDevice(body.setupCode, name, platform, now)
+    if (!paired) {
+      this.pairFailures.push(now)
+      return json(res, 403, { error: 'setup code is wrong, used or expired' })
+    }
+    this.log(`paired device ${paired.deviceId} (${name})`)
+    const response: PairResponse = paired
+    json(res, 200, response)
+  }
+
+  /** The provider sends the user's browser here after consent; answer with a page they can close. */
+  private async onOAuthCallback(url: URL, res: ServerResponse): Promise<void> {
+    try {
+      const { name, account } = await this.connectors.finish(url.searchParams)
+      html(res, 200, '已连接', `${name} 已连接到 Circle（${account}）。`, '可以关掉这个页面，回到 Circle 了。')
+    } catch (error) {
+      if (!(error instanceof ConnectorError)) throw error
+      this.log(`oauth callback failed: ${error.code}: ${error.message}`)
+      const detail = error.code === 'upstream' ? `连接没有完成：${error.message}` : error.message
+      html(res, CONNECTOR_ERROR_STATUS[error.code], '没有连上', detail, '回到 Circle 的设置里再试一次。')
+    }
+  }
+
+  private fail(res: ServerResponse, error: unknown): void {
+    this.log(`request failed: ${(error as Error).stack ?? error}`)
+    if (!res.headersSent) json(res, 500, { error: 'internal error' })
+    else res.end()
+  }
+}
+
+// -------------------------------------------------------------------- helpers
+
+function listen(server: Server, host: string, port: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, host, () => {
+      const address = server.address()
+      const actual = typeof address === 'object' && address ? address.port : port
+      resolve(`http://${host}:${actual}`)
+    })
+  })
+}
+
+function json(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(JSON.stringify(body))
+}
+
+/** A small standalone page for the browser tab the OAuth flow ends in. */
+function html(res: ServerResponse, status: number, title: string, line: string, hint: string): void {
+  const esc = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'",
+    'referrer-policy': 'no-referrer',
+  })
+  res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Circle · ${esc(title)}</title><style>
+:root{color-scheme:light dark;--bg:#f6f6f4;--card:#fff;--fg:#1d1d1b;--muted:#6b6b66}
+@media (prefers-color-scheme:dark){:root{--bg:#161615;--card:#20201e;--fg:#ececea;--muted:#9a9a94}}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif}
+main{background:var(--card);border-radius:20px;padding:36px 40px;max-width:420px;margin:16px;box-shadow:0 10px 40px rgba(0,0,0,.08)}
+h1{font-size:20px;margin:0 0 8px}p{margin:4px 0}.muted{color:var(--muted);font-size:14px}
+</style></head><body><main><h1>${esc(title)}</h1><p>${esc(line)}</p><p class="muted">${esc(hint)}</p></main></body></html>`)
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > MAX_BODY) {
+        reject(new Error('body too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+}
+
+const pathOf = (req: IncomingMessage) => new URL(req.url ?? '/', 'http://gateway').pathname
+
+function bearer(req: IncomingMessage): string | undefined {
+  return /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '')?.[1]
+}
+
+/** Browsers: `new WebSocket(url, ['circle.v1', 'circle.auth.<token>'])`. */
+function subprotocolToken(req: IncomingMessage): string | undefined {
+  const offered = (req.headers['sec-websocket-protocol'] ?? '').split(',').map(p => p.trim())
+  return offered.find(p => p.startsWith(WS_AUTH_PREFIX))?.slice(WS_AUTH_PREFIX.length) || undefined
+}
+
+function reject(socket: Duplex, status: number, text: string): void {
+  socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+}
+
+export { AgentCloseCodes }

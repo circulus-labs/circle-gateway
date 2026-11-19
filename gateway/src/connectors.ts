@@ -1,0 +1,422 @@
+// Connectors: the OAuth apps and the user's grants. In single-user mode the gateway stands in
+// for circle-server's vault: the OAuth client secret and the user's refresh tokens stay in this
+// process (refresh tokens sealed in SQLite). The agent container never gets them; a tool asks for
+// a short-lived access token over the agent entry when it needs one, and keeps it in memory only.
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import type { ConnectorInfo, ConnectorTool, ToolPolicy } from '@circle/protocol'
+import type { Store } from './store.js'
+
+/** An OAuth client as downloaded from Google Cloud Console ("installed" = Desktop app). */
+export interface OAuthClient {
+  clientId: string
+  clientSecret: string
+  type: 'installed' | 'web'
+}
+
+export interface GoogleEndpoints {
+  authorize: string
+  token: string
+  revoke: string
+  gmailProfile: string
+}
+
+export const GOOGLE: GoogleEndpoints = {
+  authorize: 'https://accounts.google.com/o/oauth2/v2/auth',
+  token: 'https://oauth2.googleapis.com/token',
+  revoke: 'https://oauth2.googleapis.com/revoke',
+  gmailProfile: 'https://gmail.googleapis.com/gmail/v1/users/me/profile',
+}
+
+/** A tool the connector's dsh plugin registers. Names must match the plugin (circle-plugins). */
+interface CatalogTool {
+  name: string
+  title: string
+  description: string
+  access: ConnectorTool['access']
+  defaultPolicy: ToolPolicy
+}
+
+interface CatalogEntry {
+  id: string
+  name: string
+  description: string
+  provider: 'google'
+  /** Scopes a new grant asks for; a stored grant missing any of them is `outdated`. */
+  scopes: string[]
+  tools: CatalogTool[]
+  /** Finds the account a fresh grant acts as (shown to the user, given to the agent). */
+  account(accessToken: string, http: Http): Promise<string>
+}
+
+type Http = (url: string, init?: RequestInit) => Promise<Response>
+
+export const CATALOG: readonly CatalogEntry[] = [
+  {
+    id: 'gmail',
+    name: 'Gmail',
+    description: '搜索、阅读和整理你的邮件，帮你写草稿和回信',
+    provider: 'google',
+    // gmail.modify covers reading, drafts, sending, labels and trash (not permanent deletion).
+    scopes: ['https://www.googleapis.com/auth/gmail.modify'],
+    tools: [
+      { name: 'gmail_search', title: '搜索邮件', description: '按发件人、主题、日期等条件找邮件', access: 'read', defaultPolicy: 'allow' },
+      { name: 'gmail_read', title: '读取邮件', description: '打开一封邮件或整个会话，看正文和附件名', access: 'read', defaultPolicy: 'allow' },
+      { name: 'gmail_draft', title: '写草稿', description: '在你的草稿箱里存一封草稿，不会发出去', access: 'write', defaultPolicy: 'allow' },
+      { name: 'gmail_send', title: '发邮件', description: '用你的账号发出邮件或回复', access: 'write', defaultPolicy: 'ask' },
+      { name: 'gmail_label', title: '整理邮件', description: '归档、标为已读或未读、加星标、加减标签', access: 'write', defaultPolicy: 'ask' },
+      { name: 'gmail_trash', title: '删除邮件', description: '移到垃圾箱，30 天内可以在 Gmail 里恢复', access: 'delete', defaultPolicy: 'ask' },
+    ],
+    async account(accessToken, http) {
+      const res = await http(GOOGLE.gmailProfile, { headers: { authorization: `Bearer ${accessToken}` } })
+      const body = (await res.json().catch(() => ({}))) as { emailAddress?: string; error?: { message?: string } }
+      if (!res.ok || !body.emailAddress) throw new ConnectorError('upstream', `Gmail profile: ${body.error?.message ?? `HTTP ${res.status}`}`)
+      return body.emailAddress
+    },
+  },
+]
+
+export type ConnectorErrorCode = 'unknown' | 'invalid' | 'unavailable' | 'bad_state' | 'denied' | 'not_connected' | 'reauth_required' | 'upstream'
+
+const POLICIES: readonly ToolPolicy[] = ['allow', 'ask', 'deny']
+
+export class ConnectorError extends Error {
+  constructor(
+    readonly code: ConnectorErrorCode,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+/** Reads the client JSON Google Cloud Console hands out ({"installed": {...}} or {"web": {...}}). */
+export function loadOAuthClient(file: string): OAuthClient {
+  const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { client_id?: string; client_secret?: string }>
+  for (const type of ['installed', 'web'] as const) {
+    const entry = parsed[type]
+    if (entry?.client_id && entry.client_secret) return { clientId: entry.client_id, clientSecret: entry.client_secret, type }
+  }
+  throw new Error(`${file} is not an OAuth client file from Google Cloud Console`)
+}
+
+/** The key that seals stored grants; created (32 random bytes, mode 600) when missing. */
+export function loadSecretKey(file: string): Buffer {
+  if (existsSync(file)) {
+    const key = Buffer.from(readFileSync(file, 'utf8').trim(), 'base64')
+    if (key.length !== 32) throw new Error(`${file} must hold a base64 32-byte key`)
+    return key
+  }
+  mkdirSync(dirname(file), { recursive: true })
+  const key = randomBytes(32)
+  writeFileSync(file, `${key.toString('base64')}\n`, { mode: 0o600 })
+  return key
+}
+
+/** AES-256-GCM; the connector id is bound as associated data so rows cannot be swapped. */
+export function seal(key: Buffer, plain: string, aad: string): string {
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  cipher.setAAD(Buffer.from(aad))
+  const body = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+  return `v1.${Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64url')}`
+}
+
+export function unseal(key: Buffer, sealed: string, aad: string): string {
+  if (!sealed.startsWith('v1.')) throw new Error('unknown sealed format')
+  const raw = Buffer.from(sealed.slice(3), 'base64url')
+  const decipher = createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12))
+  decipher.setAAD(Buffer.from(aad))
+  decipher.setAuthTag(raw.subarray(12, 28))
+  return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8')
+}
+
+export interface ConnectorsOptions {
+  store: Store
+  key: Buffer
+  /** Google OAuth client; without it Google connectors show as unavailable. */
+  google?: OAuthClient
+  endpoints?: Partial<GoogleEndpoints>
+  fetch?: Http
+  now?: () => number
+  log?: (line: string) => void
+}
+
+interface PendingGrant {
+  connector: CatalogEntry
+  verifier: string
+  redirectUri: string
+  expiresAt: number
+}
+
+interface CachedToken {
+  accessToken: string
+  expiresAt: number
+}
+
+export interface AgentToken {
+  accessToken: string
+  expiresAt: number
+  account: string
+  scopes: string[]
+}
+
+const GRANT_TTL_MS = 10 * 60_000
+/** Hand out a cached access token only while it has at least this long left. */
+const TOKEN_MARGIN_MS = 5 * 60_000
+
+export class Connectors {
+  private readonly store: Store
+  private readonly key: Buffer
+  private readonly google: OAuthClient | undefined
+  private readonly endpoints: GoogleEndpoints
+  private readonly http: Http
+  private readonly now: () => number
+  private readonly log: (line: string) => void
+  /** Authorizations in flight, by OAuth `state`. Lost on restart; the user just starts again. */
+  private readonly pending = new Map<string, PendingGrant>()
+  private readonly cache = new Map<string, CachedToken>()
+  private readonly refreshing = new Map<string, Promise<AgentToken>>()
+
+  constructor(options: ConnectorsOptions) {
+    this.store = options.store
+    this.key = options.key
+    this.google = options.google
+    this.endpoints = { ...GOOGLE, ...options.endpoints }
+    this.http = options.fetch ?? ((url, init) => fetch(url, init))
+    this.now = options.now ?? Date.now
+    this.log = options.log ?? (() => {})
+  }
+
+  list(): ConnectorInfo[] {
+    return CATALOG.map(entry => this.info(entry))
+  }
+
+  /** Sets how one tool may run (see ToolPolicy); answers the connector's updated info. */
+  setPolicy(id: string, tool: string, policy: unknown): ConnectorInfo {
+    const entry = this.entry(id)
+    const spec = entry.tools.find(t => t.name === tool)
+    if (!spec) throw new ConnectorError('unknown', `${entry.name} 没有 ${tool} 这个工具。`)
+    if (!POLICIES.includes(policy as ToolPolicy)) throw new ConnectorError('invalid', 'policy 只能是 allow、ask 或 deny。')
+    this.store.setToolPolicy(id, tool, policy === spec.defaultPolicy ? undefined : (policy as ToolPolicy))
+    this.log(`connector ${id}: ${tool} set to ${policy}`)
+    return this.info(entry)
+  }
+
+  private info(entry: CatalogEntry): ConnectorInfo {
+    const row = this.store.getConnector(entry.id)
+    const outdated = row?.status === 'connected' && entry.scopes.some(scope => !row.scopes.includes(scope))
+    return {
+      id: entry.id,
+      name: entry.name,
+      description: entry.description,
+      provider: entry.provider,
+      available: this.google !== undefined,
+      status: row ? row.status : 'disconnected',
+      ...(row?.account ? { account: row.account } : {}),
+      ...(row ? { connectedAt: row.connectedAt } : {}),
+      ...(outdated ? { outdated: true } : {}),
+      tools: this.tools(entry),
+    }
+  }
+
+  private tools(entry: CatalogEntry): ConnectorTool[] {
+    const chosen = this.store.toolPolicies(entry.id)
+    return entry.tools.map(tool => {
+      const stored = chosen.get(tool.name) as ToolPolicy | undefined
+      return { ...tool, policy: stored && POLICIES.includes(stored) ? stored : tool.defaultPolicy }
+    })
+  }
+
+  /** Starts authorization: returns the provider URL to open in the user's browser. */
+  begin(id: string, redirectUri: string): { url: string; expiresAt: number } {
+    const connector = this.entry(id)
+    const client = this.client()
+    const now = this.now()
+    for (const [state, grant] of this.pending) if (grant.expiresAt <= now) this.pending.delete(state)
+    const state = randomBytes(24).toString('base64url')
+    const verifier = randomBytes(32).toString('base64url')
+    const expiresAt = now + GRANT_TTL_MS
+    this.pending.set(state, { connector, verifier, redirectUri, expiresAt })
+    const url = new URL(this.endpoints.authorize)
+    url.search = new URLSearchParams({
+      client_id: client.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: connector.scopes.join(' '),
+      // A refresh token, and the consent screen every time so Google always returns one.
+      access_type: 'offline',
+      prompt: 'consent',
+      state,
+      code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+      code_challenge_method: 'S256',
+    }).toString()
+    return { url: url.toString(), expiresAt }
+  }
+
+  /** Finishes authorization from the provider's redirect (the `/v1/oauth/callback` query). */
+  async finish(query: URLSearchParams): Promise<{ name: string; account: string }> {
+    const state = query.get('state') ?? ''
+    const grant = this.pending.get(state)
+    if (!grant || grant.expiresAt <= this.now()) {
+      this.pending.delete(state)
+      throw new ConnectorError('bad_state', '这个授权链接已经失效了。回到 Circle 的设置里重新连接。')
+    }
+    this.pending.delete(state)
+    const denied = query.get('error')
+    if (denied) throw new ConnectorError('denied', denied === 'access_denied' ? '你没有同意授权，没有连接。' : `授权失败：${denied}`)
+    const code = query.get('code')
+    if (!code) throw new ConnectorError('bad_state', '回调里没有授权码。')
+
+    const token = await this.tokenRequest({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: grant.redirectUri,
+      code_verifier: grant.verifier,
+    })
+    if (!token.refresh_token) throw new ConnectorError('upstream', 'Google 没有返回 refresh token，请重新连接。')
+    const scopes = (token.scope ?? grant.connector.scopes.join(' ')).split(' ').filter(Boolean)
+    const missing = grant.connector.scopes.filter(s => !scopes.includes(s))
+    let account: string
+    try {
+      account = await grant.connector.account(token.access_token, this.http)
+    } catch (error) {
+      // Nothing was stored, so don't leave an orphaned grant on the user's account.
+      await this.revoke(grant.connector.id, token.refresh_token)
+      throw error
+    }
+    const now = this.now()
+    this.store.putConnector({
+      id: grant.connector.id,
+      account,
+      scopes,
+      secret: seal(this.key, token.refresh_token, grant.connector.id),
+      status: 'connected',
+      connectedAt: now,
+    })
+    this.cache.set(grant.connector.id, { accessToken: token.access_token, expiresAt: now + token.expires_in * 1000 })
+    this.log(`connector ${grant.connector.id} connected${missing.length ? ` without ${missing.join(', ')}` : ''}`)
+    return { name: grant.connector.name, account }
+  }
+
+  /** Revokes the grant at the provider (best effort) and forgets it. */
+  async disconnect(id: string): Promise<boolean> {
+    this.entry(id)
+    const row = this.store.getConnector(id)
+    this.cache.delete(id)
+    if (!row) return false
+    let refreshToken: string | undefined
+    try {
+      refreshToken = unseal(this.key, row.secret, id)
+    } catch (error) {
+      this.log(`connector ${id}: stored grant unreadable, not revoked: ${(error as Error).message}`)
+    }
+    if (refreshToken) await this.revoke(id, refreshToken)
+    this.store.deleteConnector(id)
+    this.log(`connector ${id} disconnected`)
+    return true
+  }
+
+  /** Connectors the agent may use now, with the user's policy for each of their tools. */
+  connected(): Array<{ id: string; account?: string; scopes: string[]; tools: Record<string, ToolPolicy> }> {
+    return CATALOG.flatMap(entry => {
+      const row = this.store.getConnector(entry.id)
+      if (row?.status !== 'connected') return []
+      const tools = Object.fromEntries(this.tools(entry).map(t => [t.name, t.policy]))
+      return [{ id: entry.id, ...(row.account ? { account: row.account } : {}), scopes: row.scopes, tools }]
+    })
+  }
+
+  /** A short-lived access token for the agent, refreshed when the cached one is about to expire. */
+  accessToken(id: string): Promise<AgentToken> {
+    this.entry(id)
+    const row = this.store.getConnector(id)
+    if (!row) throw new ConnectorError('not_connected', `${id} is not connected`)
+    if (row.status !== 'connected') throw new ConnectorError('reauth_required', `${id} needs to be connected again`)
+    const cached = this.cache.get(id)
+    if (cached && cached.expiresAt - this.now() > TOKEN_MARGIN_MS) {
+      return Promise.resolve({ ...cached, account: row.account ?? '', scopes: row.scopes })
+    }
+    let refresh = this.refreshing.get(id)
+    if (!refresh) {
+      refresh = this.refresh(id, row.secret, row.account ?? '', row.scopes).finally(() => this.refreshing.delete(id))
+      this.refreshing.set(id, refresh)
+    }
+    return refresh
+  }
+
+  private async refresh(id: string, secret: string, account: string, scopes: string[]): Promise<AgentToken> {
+    let token: TokenResponse
+    try {
+      token = await this.tokenRequest({ grant_type: 'refresh_token', refresh_token: unseal(this.key, secret, id) })
+    } catch (error) {
+      if (error instanceof ConnectorError && error.message.startsWith('invalid_grant')) {
+        this.store.setConnectorStatus(id, 'expired')
+        this.cache.delete(id)
+        this.log(`connector ${id}: the grant no longer works; marked expired`)
+        throw new ConnectorError('reauth_required', `${id} needs to be connected again`)
+      }
+      throw error
+    }
+    const cached = { accessToken: token.access_token, expiresAt: this.now() + token.expires_in * 1000 }
+    this.cache.set(id, cached)
+    return { ...cached, account, scopes }
+  }
+
+  /** Best-effort revocation at the provider; failures are logged, never thrown. */
+  private async revoke(id: string, refreshToken: string): Promise<void> {
+    try {
+      const res = await this.http(this.endpoints.revoke, { method: 'POST', body: new URLSearchParams({ token: refreshToken }), signal: AbortSignal.timeout(15_000) })
+      if (!res.ok && res.status !== 400) this.log(`connector ${id}: revoke answered HTTP ${res.status}`)
+    } catch (error) {
+      this.log(`connector ${id}: revoke failed: ${(error as Error).message}`)
+    }
+  }
+
+  private async tokenRequest(params: Record<string, string>): Promise<TokenResponse> {
+    const client = this.client()
+    const body = new URLSearchParams({ ...params, client_id: client.clientId, client_secret: client.clientSecret })
+    let res: Response
+    try {
+      res = await this.http(this.endpoints.token, { method: 'POST', body, signal: AbortSignal.timeout(15_000) })
+    } catch (error) {
+      throw new ConnectorError('upstream', `Google token endpoint unreachable: ${(error as Error).message}`)
+    }
+    const json = (await res.json().catch(() => ({}))) as Partial<TokenResponse> & { error?: string; error_description?: string }
+    if (!res.ok || !json.access_token) {
+      // The message starts with Google's error code; `refresh` matches on invalid_grant.
+      throw new ConnectorError('upstream', `${json.error ?? `HTTP ${res.status}`}${json.error_description ? `: ${json.error_description}` : ''}`)
+    }
+    return { access_token: json.access_token, expires_in: Number(json.expires_in ?? 3600), ...(json.refresh_token ? { refresh_token: json.refresh_token } : {}), ...(json.scope ? { scope: json.scope } : {}) }
+  }
+
+  private entry(id: string): CatalogEntry {
+    const entry = CATALOG.find(e => e.id === id)
+    if (!entry) throw new ConnectorError('unknown', `no connector "${id}"`)
+    return entry
+  }
+
+  private client(): OAuthClient {
+    if (!this.google) throw new ConnectorError('unavailable', 'this server has no Google OAuth client configured')
+    return this.google
+  }
+}
+
+interface TokenResponse {
+  access_token: string
+  expires_in: number
+  refresh_token?: string
+  scope?: string
+}
+
+/** HTTP status for each error code, shared by the client and agent entries. */
+export const CONNECTOR_ERROR_STATUS: Record<ConnectorErrorCode, number> = {
+  unknown: 404,
+  invalid: 400,
+  unavailable: 409,
+  bad_state: 400,
+  denied: 400,
+  not_connected: 409,
+  reauth_required: 409,
+  upstream: 502,
+}
