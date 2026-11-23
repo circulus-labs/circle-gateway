@@ -103,7 +103,7 @@ export async function connectClient(gw, token, { since, subprotocol = false } = 
 export async function fakeAgent(gw, { token = AGENT_TOKEN, hello } = {}) {
   const ws = new WebSocket(gw.agentWs, { headers: { authorization: `Bearer ${token}` } })
   const { inbox, next } = inboxOf(ws)
-  const state = { initialized: 0, resumed: 0, queries: [], answers: [], runtime: 1 }
+  const state = { initialized: 0, resumed: 0, queries: [], blocks: [], saved: [], answers: [], runtime: 1 }
   let nextReq = 1
   const send = frame => ws.send(JSON.stringify({ jsonrpc: '2.0', ...frame }))
   const notify = (method, params) => send({ method, params })
@@ -127,8 +127,9 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello } = {}) {
         state.resumed += 1
         return send({ id: frame.id, error: { code: -32602, message: 'session not found' } })
       case 'session/query': {
-        const text = frame.params.contentBlocks[0].text
+        const text = frame.params.contentBlocks.find(b => b.type === 'text')?.text ?? ''
         state.queries.push(text)
+        state.blocks.push(frame.params.contentBlocks)
         reply({ kind: 'prompt', messageId: `msg-${state.queries.length}` })
         notify('session.status', { sessionId: 'main', status: 'running' })
         if (text === 'ask') {
@@ -150,6 +151,11 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello } = {}) {
         event('turn/end', { turn: 1, reason: { kind: 'completed' } })
         notify('session.status', { sessionId: 'main', status: 'idle' })
         return
+      }
+      case 'circle/attachment.save': {
+        const { id, name, data } = frame.params
+        state.saved.push({ id, name, bytes: Buffer.from(data, 'base64') })
+        return reply({ path: `/workspace/attachments/${id}/${name}` })
       }
       case 'circle/runtime.restart':
         reply({})

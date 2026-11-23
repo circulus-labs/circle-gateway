@@ -12,6 +12,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 - 把 `user-question/ask` 和 `approval/request` 变成卡片，把任何一台设备的回答送回 dsh，并让其他设备上的卡片消失
 - 多端同步：对话事件存进 SQLite，带递增的 `seq`；客户端重连时按游标补发
 - 离线排队：agent 不在线时，用户消息进持久化的发件箱，agent 回来后按顺序送达
+- 附件：客户端先上传（`POST /v1/attachments`），消息里带附件 id；图片内联进 `session/query` 交给 dsh，其他文件先让 agent-host 存进工作区（`circle/attachment.save`），再告诉模型路径
 - 设备：设置码配对、每台设备一个凭证（只存哈希）、设备列表和吊销
 - abort：让 agent-host 重启 dsh（dsh 没有取消方法），会话随后恢复
 - connectors（现在只有 Gmail）：替用户走 OAuth 授权，保管 refresh token（加密存储）和 OAuth 应用的 client secret，给容器里的插件发短期 access token。多租户模式下这部分应该归 circle-server
@@ -26,7 +27,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `gateway/src/gateway.ts` | 两个 HTTP/WebSocket 入口、HTTP API、鉴权 |
 | `gateway/src/conversation.ts` | 一个用户的对话：agent 初始化与恢复、卡片、发件箱、向各设备广播 |
 | `gateway/src/agent-link.ts` | agent 连接上的 JSON-RPC 客户端 |
-| `gateway/src/translate.ts` | dsh → 客户端协议的翻译（dsh 升级时主要看这个文件） |
+| `gateway/src/translate.ts` | dsh ↔ 客户端协议的翻译，包括用户消息和附件变成 dsh 的 content blocks（dsh 升级时主要看这个文件） |
 | `gateway/src/connectors.ts` | connector 目录（含每个工具和它的默认权限）、OAuth 授权（PKCE）、refresh token 的加密存储和刷新、吊销、工具权限 |
 | `gateway/src/store.ts` | SQLite（`node:sqlite`）：设备、设置码、事件、卡片、发件箱、connector 授权和用户改过的工具权限 |
 | `gateway/src/model-ref.ts` | `provider/model` 拆分，复制自 circle-agent `host/src/model-ref.ts`，两边要保持一致 |
@@ -44,6 +45,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `POST /v1/pair` | 设置码 → 设备凭证 |
 | `GET /v1/devices`、`DELETE /v1/devices/:id` | 设备管理 |
 | `GET /v1/history?since=&limit=` | 翻历史 |
+| `POST /v1/attachments?name=`、`GET /v1/attachments/:id` | 上传附件（请求体是文件，最大 20 MB）、下载附件 |
 | `GET /v1/connectors`、`POST /v1/connectors/:id/connect`、`DELETE /v1/connectors/:id` | connector 状态（含每个工具的权限）、开始授权、断开 |
 | `PUT /v1/connectors/:id/tools/:tool` | 改一个工具的权限：`allow` / `ask` / `deny` |
 | `GET /v1/oauth/callback` | 提供方授权后浏览器跳回的页面 |
@@ -67,8 +69,9 @@ pnpm test
 ```
 
 测试用一个假的 agent（按 dsh 的线上格式应答）连进网关，覆盖：配对和鉴权、离线排队后送达、卡片多端显示且先答者生效、断线答卡后重新送达、按游标补发、abort、凭证吊销、网关重启后数据还在。
+附件的测试：上传鉴权、按文件头判断图片（扩展名是 .png 但内容不是图片的算普通文件）、文件名去掉目录、超过 20 MB 返回 413、图片内联和文件先存进容器、只有附件的消息、未知附件 id 被拒、旧 agent 镜像收不了文件时的送达失败提示、排队中的附件在网关重启后照样送达、旧数据库自动加列。
 connector 的测试用一个假的 Google：授权链接的参数、伪造或重放的 `state` 被拒、PKCE 校验、refresh token 在数据库文件里是密文、只有 agent 凭证能取 token、并发刷新只刷一次、授权被撤销后变成 `expired`、断开时吊销、日志里没有 token、用户拒绝授权、授权后查不到账号时吊销刚拿到的授权；工具权限的默认值、修改、非法值、旧授权标成 `outdated`、断开后设置还在。
-16 个测试都显示 `✔` 即通过。
+22 个测试都显示 `✔` 即通过。
 
 ### 2. 自部署 + 真实模型
 
@@ -199,7 +202,7 @@ agent 镜像里要有 Gmail 插件（circle-plugins 的 `gmail/`，`pnpm image` 
 - 没有逐 token 的流式输出：dsh 的 SDK 协议按步骤给出完整的 assistant 消息。
 - `subagent.*`、`session.query.completed`、dsh 自己记录的 `user/message`（比如 goal 回合）还没有映射成事件。
 - 用户消息的 `delivery: steer` 去掉了：dsh 的 SDK 协议没有对应接口，运行中发的消息会排在当前回合之后。
-- 历史只增不减，没有清理策略。
+- 历史只增不减，没有清理策略。附件内容也存在 SQLite 里，同样不清理；上传了但最后没发出去的附件也会留着。
 - connector 授权的加密密钥和数据库在同一个卷里，只能防"数据库文件单独泄露"；多租户模式下应该交给 circle-server 的 vault 或 KMS。
 - 容器能拿到带 `gmail.modify` 权限的 access token。工具权限只约束模型通过工具做的事；容器被攻破时，可以绕过它直接调 Gmail API。要更严，就让网关代办写操作并在网关上审批。
 - 网关的 connector 目录里写着每个工具的名字和默认权限，要和 circle-plugins 里插件的 `TOOLS` 表保持一致。

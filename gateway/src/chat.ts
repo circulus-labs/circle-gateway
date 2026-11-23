@@ -105,7 +105,10 @@ async function chat(): Promise<void> {
     const dim = (text: string) => (replay ? `\x1b[2m${text}\x1b[0m` : text)
     switch (event.kind) {
       case 'user_message':
-        if (replay || event.deviceId !== config.deviceId) console.log(dim(`you${event.deviceId === config.deviceId ? '' : ` (${event.deviceId})`}: ${event.text}`))
+        if (replay || event.deviceId !== config.deviceId) {
+          const files = event.attachments?.length ? ` [${event.attachments.map(a => a.name).join(', ')}]` : ''
+          console.log(dim(`you${event.deviceId === config.deviceId ? '' : ` (${event.deviceId})`}: ${event.text}${files}`))
+        }
         break
       case 'assistant_message':
         console.log(dim(`circle: ${event.text}`))

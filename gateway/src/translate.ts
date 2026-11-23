@@ -1,4 +1,4 @@
-// dsh -> Circle client protocol. Pure functions over dsh's wire shapes (see
+// dsh <-> Circle client protocol. Pure functions over dsh's wire shapes (see
 // @deepseek-ai/dsh-sdk-protocol, dsh-session's SessionEventMap, dsh-user-questions), so
 // that when dsh changes, this is the file to update.
 import { TOOL_OUTPUT_LIMIT, type ApprovalCard, type QuestionCard, type QuestionItem } from '@circle/protocol'
@@ -88,6 +88,37 @@ export function translateSessionEvent(event: any, pending: Map<string, PendingTo
       // system and developer messages are internal to the agent loop.
       return []
   }
+}
+
+/** An attachment ready to go to the agent: an image's bytes, or where a file was saved in the container. */
+export type PromptAttachment =
+  | { kind: 'image'; name: string; mimeType: string; data: Uint8Array }
+  | { kind: 'file'; name: string; mimeType: string; size: number; path: string }
+
+/**
+ * A Circle user message -> dsh `session/query` content blocks. Images go inline
+ * (`SdkEncodedImageBlock`; dsh admits them into its attachment store). Other files were saved
+ * in the container by agent-host (`circle/attachment.save`); the model gets one line per file
+ * naming its path, the same shape dsh itself uses for file attachments, and reads it on demand.
+ */
+export function promptBlocks(text: string, attachments: readonly PromptAttachment[]): unknown[] {
+  const blocks: unknown[] = []
+  if (text.trim()) blocks.push({ type: 'text', text })
+  for (const a of attachments) {
+    if (a.kind === 'image') blocks.push({ type: 'image', data: Buffer.from(a.data).toString('base64'), mimeType: a.mimeType, name: a.name })
+  }
+  const files = attachments.filter(a => a.kind === 'file')
+  if (files.length > 0) {
+    const lines = files.map(f => `- ${f.name} (${f.mimeType}, ${humanSize(f.size)}): ${f.path}`)
+    blocks.push({ type: 'text', text: `[The user attached ${files.length === 1 ? 'a file' : `${files.length} files`}, saved read-only in your workspace; read ${files.length === 1 ? 'it' : 'them'} with your tools when needed]\n${lines.join('\n')}` })
+  }
+  return blocks
+}
+
+function humanSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
 /** dsh `user-question/ask` params -> question card. */

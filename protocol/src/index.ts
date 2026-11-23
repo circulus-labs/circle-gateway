@@ -15,6 +15,18 @@ export const PROTOCOL_VERSION = 1
 /** Longest tool output the gateway forwards in `tool_end`. */
 export const TOOL_OUTPUT_LIMIT = 8000
 
+/** Largest file `POST /v1/attachments` accepts, in bytes. */
+export const ATTACHMENT_SIZE_LIMIT = 20 * 1024 * 1024
+
+/** Most attachments one user message may carry. */
+export const ATTACHMENTS_PER_MESSAGE = 10
+
+/**
+ * Image types the agent sees as images (dsh admits these inline); anything else is a file the
+ * agent reads on demand from its workspace.
+ */
+export const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+
 // ---------------------------------------------------------------------------
 // Agent status
 // ---------------------------------------------------------------------------
@@ -104,6 +116,26 @@ export type CardResponse =
 export type CardCloseReason = 'answered' | 'canceled' | 'aborted'
 
 // ---------------------------------------------------------------------------
+// Attachments: files a user sends with a message
+// ---------------------------------------------------------------------------
+
+/**
+ * A file uploaded with `POST /v1/attachments`, then referenced by id in `user_message`.
+ * Download it with `GET /v1/attachments/:id`.
+ */
+export interface Attachment {
+  /** `att_…`, assigned by the gateway. */
+  id: string
+  /** The file name the client gave, for display. */
+  name: string
+  mimeType: string
+  /** Bytes. */
+  size: number
+  /** `image`: one of IMAGE_MIME_TYPES, shown to the model as an image. `file`: anything else. */
+  kind: 'image' | 'file'
+}
+
+// ---------------------------------------------------------------------------
 // Conversation events (persisted, ordered by seq)
 // ---------------------------------------------------------------------------
 
@@ -119,8 +151,10 @@ export type ConversationEvent = EventBase &
         kind: 'user_message'
         /** The client-chosen id from `user_message`. */
         clientId: string
+        /** May be empty when the message only carries attachments. */
         text: string
         deviceId: string
+        attachments?: Attachment[]
       }
     | { kind: 'assistant_message'; text: string; reasoning?: string }
     | { kind: 'tool_start'; toolCallId: string; name: string; args: string }
@@ -177,7 +211,10 @@ export type ClientMessage =
       type: 'user_message'
       /** Client-chosen id, echoed in `user_message_accepted` and the event. */
       id: string
+      /** May be empty when `attachments` is not. */
       text: string
+      /** Ids from `POST /v1/attachments`, in the order the user added them. */
+      attachments?: string[]
     }
   | { type: 'card_response'; cardId: string; response: CardResponse }
   /** Stop what the agent is doing now (restarts the runtime; the conversation is kept). */
@@ -220,7 +257,7 @@ export type ServerMessage =
   | { type: 'error'; code: ErrorCode; message: string }
   | { type: 'pong' }
 
-export type ErrorCode = 'bad_frame' | 'hello_required' | 'unknown_card' | 'bad_response' | 'agent_unavailable' | 'internal'
+export type ErrorCode = 'bad_frame' | 'hello_required' | 'unknown_card' | 'bad_response' | 'unknown_attachment' | 'agent_unavailable' | 'internal'
 
 // ---------------------------------------------------------------------------
 // HTTP API (JSON)
@@ -317,6 +354,13 @@ export interface ToolPolicyRequest {
   policy: ToolPolicy
 }
 
+/**
+ * POST /v1/attachments?name=<file name> (auth): the request body is the file's bytes and
+ * `Content-Type` its type. Answers the stored `Attachment` (201); 413 above
+ * ATTACHMENT_SIZE_LIMIT. GET /v1/attachments/:id (auth) answers the bytes.
+ */
+export type UploadAttachmentResponse = Attachment
+
 /** GET /v1/history?since=<seq>&limit=<n> (auth): events with seq > since, oldest first. */
 export interface HistoryResponse {
   events: ConversationEvent[]
@@ -363,8 +407,17 @@ export function parseClientMessage(raw: string): ClientMessage | { error: string
     }
     case 'user_message': {
       if (typeof data.id !== 'string' || data.id === '' || data.id.length > 128) return { error: 'user_message needs a string "id" (1-128 chars)' }
-      if (typeof data.text !== 'string' || data.text.trim() === '') return { error: 'user_message needs non-empty "text"' }
-      return { type: 'user_message', id: data.id, text: data.text }
+      if (typeof data.text !== 'string') return { error: 'user_message needs a string "text"' }
+      const attachments = data.attachments
+      if (attachments !== undefined) {
+        if (!isStringArray(attachments) || attachments.length > ATTACHMENTS_PER_MESSAGE) {
+          return { error: `user_message.attachments must be a list of up to ${ATTACHMENTS_PER_MESSAGE} attachment ids` }
+        }
+        if (new Set(attachments).size !== attachments.length) return { error: 'user_message.attachments lists an id twice' }
+      }
+      const files = attachments ?? []
+      if (data.text.trim() === '' && files.length === 0) return { error: 'user_message needs non-empty "text" or attachments' }
+      return files.length > 0 ? { type: 'user_message', id: data.id, text: data.text, attachments: files } : { type: 'user_message', id: data.id, text: data.text }
     }
     case 'card_response': {
       if (typeof data.cardId !== 'string') return { error: 'card_response needs "cardId"' }
