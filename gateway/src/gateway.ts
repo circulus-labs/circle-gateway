@@ -3,17 +3,20 @@
 //   client entry (public)     GET /v1/info · POST /v1/pair · GET/DELETE /v1/devices · GET /v1/history
 //                             GET /v1/connectors · POST /v1/connectors/:id/connect · DELETE /v1/connectors/:id
 //                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
+//                             POST /v1/attachments · GET /v1/attachments/:id
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
 //                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
+  ATTACHMENT_SIZE_LIMIT,
+  IMAGE_MIME_TYPES,
   PROTOCOL_VERSION,
   WS_AUTH_PREFIX,
   WS_SUBPROTOCOL,
@@ -25,6 +28,7 @@ import {
   type InfoResponse,
   type PairResponse,
   type ServerMessage,
+  type UploadAttachmentResponse,
 } from '@circle/protocol'
 import { AgentCloseCodes } from './agent-link.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
@@ -199,7 +203,7 @@ export class Gateway {
     // Clients authenticate with a bearer token, never cookies, so any origin may call the API.
     res.setHeader('access-control-allow-origin', '*')
     res.setHeader('access-control-allow-headers', 'authorization, content-type')
-    res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
+    res.setHeader('access-control-allow-methods', 'GET, POST, PUT, DELETE, OPTIONS')
     if (req.method === 'OPTIONS') return void res.writeHead(204).end()
 
     const url = new URL(req.url ?? '/', 'http://gateway')
@@ -264,6 +268,9 @@ export class Gateway {
         return { ok: true }
       })
     }
+    if (route === 'POST /v1/attachments') return this.onUpload(req, res, url, deviceId)
+    const download = /^GET \/v1\/attachments\/(att_[\w-]+)$/.exec(route)
+    if (download) return this.onDownload(res, download[1]!)
     if (route === 'GET /v1/history') {
       const since = Number(url.searchParams.get('since') ?? 0)
       const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 200), 1), 1000)
@@ -296,6 +303,49 @@ export class Gateway {
     this.log(`paired device ${paired.deviceId} (${name})`)
     const response: PairResponse = paired
     json(res, 200, response)
+  }
+
+  /** POST /v1/attachments?name=…: the body is the file. Stored until the message that uses it is sent (and kept for history). */
+  private async onUpload(req: IncomingMessage, res: ServerResponse, url: URL, deviceId: string): Promise<void> {
+    const declared = Number(req.headers['content-length'] ?? NaN)
+    if (declared > ATTACHMENT_SIZE_LIMIT) {
+      req.resume()
+      return json(res, 413, { error: 'too_large', message: `files can be up to ${ATTACHMENT_SIZE_LIMIT / 1024 / 1024} MB` })
+    }
+    let data: Buffer
+    try {
+      data = await readBytes(req, ATTACHMENT_SIZE_LIMIT)
+    } catch (error) {
+      if ((error as Error).message === 'body too large') return json(res, 413, { error: 'too_large', message: `files can be up to ${ATTACHMENT_SIZE_LIMIT / 1024 / 1024} MB` })
+      throw error
+    }
+    if (data.length === 0) return json(res, 400, { error: 'invalid', message: 'the file is empty' })
+    const name = fileName(url.searchParams.get('name'))
+    const declaredType = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase()
+    const sniffed = imageType(data)
+    // An image only when the bytes say so: dsh refuses images whose bytes do not match their type.
+    const kind = sniffed && (declaredType === sniffed || declaredType.startsWith('image/') || declaredType === '' || declaredType === 'application/octet-stream') ? 'image' : 'file'
+    const mimeType = kind === 'image' ? sniffed! : /^[\w.+-]+\/[\w.+-]+$/.test(declaredType) ? declaredType : 'application/octet-stream'
+    const attachment: UploadAttachmentResponse = { id: `att_${randomUUID().replaceAll('-', '').slice(0, 20)}`, name, mimeType, size: data.length, kind }
+    this.store.putAttachment(attachment, deviceId, data)
+    this.log(`device ${deviceId} uploaded ${attachment.id} (${kind}, ${data.length} bytes)`)
+    json(res, 201, attachment)
+  }
+
+  private onDownload(res: ServerResponse, id: string): void {
+    const attachment = this.store.getAttachment(id)
+    const data = attachment && this.store.attachmentData(id)
+    if (!attachment || !data) return json(res, 404, { error: 'not found' })
+    res.writeHead(200, {
+      'content-type': attachment.mimeType,
+      'content-length': String(data.length),
+      'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(attachment.name)}`,
+      'content-security-policy': 'sandbox',
+      'x-content-type-options': 'nosniff',
+      // Attachments never change; devices may keep them.
+      'cache-control': 'private, max-age=31536000, immutable',
+    })
+    res.end(data)
   }
 
   /** The provider sends the user's browser here after consent; answer with a page they can close. */
@@ -371,6 +421,41 @@ function readBody(req: IncomingMessage): Promise<string> {
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
     req.on('error', reject)
   })
+}
+
+function readBytes(req: IncomingMessage, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        req.removeAllListeners('data')
+        req.resume() // drain the rest so the 413 reaches the client
+        reject(new Error('body too large'))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('error', reject)
+  })
+}
+
+/** A display name from the client: no directories, no control characters, not too long. */
+function fileName(raw: string | null): string {
+  const base = (raw ?? '').split(/[\\/]/).pop() ?? ''
+  const clean = base.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200)
+  return clean === '' || clean === '.' || clean === '..' ? 'file' : clean
+}
+
+/** The image type the bytes start with, if it is one dsh accepts. */
+function imageType(data: Buffer): (typeof IMAGE_MIME_TYPES)[number] | undefined {
+  if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png'
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  if (data.length >= 6 && /^GIF8[79]a$/.test(data.subarray(0, 6).toString('latin1'))) return 'image/gif'
+  if (data.length >= 12 && data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp'
+  return undefined
 }
 
 const pathOf = (req: IncomingMessage) => new URL(req.url ?? '/', 'http://gateway').pathname

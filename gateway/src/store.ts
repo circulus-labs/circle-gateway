@@ -1,12 +1,13 @@
 // Single-user mode persistence: one SQLite file (node:sqlite, no native dependency).
 // Holds the server identity, paired devices, one-time setup codes, the conversation event
-// log, cards, prompts waiting for the agent, and connector grants. Device and agent credentials
-// are stored as SHA-256 hashes; connector refresh tokens are sealed by connectors.ts.
+// log, cards, prompts waiting for the agent, attachments users sent (bytes included), and
+// connector grants. Device and agent credentials are stored as SHA-256 hashes; connector
+// refresh tokens are sealed by connectors.ts.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { Card, CardCloseReason, CardResponse, ConversationEvent, DeviceInfo } from '@circle/protocol'
+import type { Attachment, Card, CardCloseReason, CardResponse, ConversationEvent, DeviceInfo } from '@circle/protocol'
 
 export const hashSecret = (secret: string) => createHash('sha256').update(secret).digest('hex')
 export const newSecret = (bytes = 32) => randomBytes(bytes).toString('base64url')
@@ -40,6 +41,8 @@ export interface OutboxItem {
   clientId: string
   text: string
   seq: number
+  /** Attachment ids, in order. */
+  attachments: string[]
 }
 
 const SCHEMA = `
@@ -94,7 +97,18 @@ CREATE TABLE IF NOT EXISTS connector_tools (
 CREATE TABLE IF NOT EXISTS outbox (
   client_id TEXT PRIMARY KEY,
   text TEXT NOT NULL,
-  seq INTEGER NOT NULL
+  seq INTEGER NOT NULL,
+  attachments TEXT
+);
+CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  data BLOB NOT NULL
 );
 `
 
@@ -106,6 +120,13 @@ export class Store {
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
     this.db.exec(SCHEMA)
+    this.migrate()
+  }
+
+  /** Brings databases created by older versions up to SCHEMA. */
+  private migrate(): void {
+    const outbox = this.db.prepare('PRAGMA table_info(outbox)').all() as Array<{ name: string }>
+    if (!outbox.some(c => c.name === 'attachments')) this.db.exec('ALTER TABLE outbox ADD COLUMN attachments TEXT')
   }
 
   close(): void {
@@ -314,19 +335,42 @@ export class Store {
   // ------------------------------------------------------------------ outbox
 
   enqueuePrompt(item: OutboxItem): void {
-    this.db.prepare('INSERT OR IGNORE INTO outbox (client_id, text, seq) VALUES (?, ?, ?)').run(item.clientId, item.text, item.seq)
+    this.db
+      .prepare('INSERT OR IGNORE INTO outbox (client_id, text, seq, attachments) VALUES (?, ?, ?, ?)')
+      .run(item.clientId, item.text, item.seq, item.attachments.length > 0 ? JSON.stringify(item.attachments) : null)
   }
 
   outbox(): OutboxItem[] {
-    return (this.db.prepare('SELECT client_id, text, seq FROM outbox ORDER BY seq').all() as Array<{ client_id: string; text: string; seq: number }>).map(r => ({
-      clientId: r.client_id,
-      text: r.text,
-      seq: r.seq,
-    }))
+    const rows = this.db.prepare('SELECT client_id, text, seq, attachments FROM outbox ORDER BY seq').all() as Array<{
+      client_id: string
+      text: string
+      seq: number
+      attachments: string | null
+    }>
+    return rows.map(r => ({ clientId: r.client_id, text: r.text, seq: r.seq, attachments: r.attachments ? (JSON.parse(r.attachments) as string[]) : [] }))
   }
 
   removeFromOutbox(clientId: string): void {
     this.db.prepare('DELETE FROM outbox WHERE client_id = ?').run(clientId)
+  }
+
+  // ------------------------------------------------------------------ attachments
+
+  putAttachment(attachment: Attachment, deviceId: string, data: Uint8Array, now = Date.now()): void {
+    this.db
+      .prepare('INSERT INTO attachments (id, name, mime_type, size, kind, device_id, created_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(attachment.id, attachment.name, attachment.mimeType, attachment.size, attachment.kind, deviceId, now, data)
+  }
+
+  /** An attachment's description, without its bytes. */
+  getAttachment(id: string): Attachment | undefined {
+    const row = this.db.prepare('SELECT id, name, mime_type, size, kind FROM attachments WHERE id = ?').get(id) as AttachmentRow | undefined
+    return row && toAttachment(row)
+  }
+
+  attachmentData(id: string): Uint8Array | undefined {
+    const row = this.db.prepare('SELECT data FROM attachments WHERE id = ?').get(id) as { data: Uint8Array } | undefined
+    return row?.data
   }
 
   /** True when a user message with this client id was already recorded (duplicate send). */
@@ -350,6 +394,15 @@ interface EventRow {
   data: string
 }
 const toEvent = (row: EventRow): ConversationEvent => ({ seq: row.seq, time: row.time, kind: row.kind, ...JSON.parse(row.data) }) as ConversationEvent
+
+interface AttachmentRow {
+  id: string
+  name: string
+  mime_type: string
+  size: number
+  kind: 'image' | 'file'
+}
+const toAttachment = (row: AttachmentRow): Attachment => ({ id: row.id, name: row.name, mimeType: row.mime_type, size: row.size, kind: row.kind })
 
 interface CardRow {
   id: string

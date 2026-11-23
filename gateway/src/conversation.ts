@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import {
   checkCardResponse,
   type AgentStatus,
+  type Attachment,
   type Card,
   type CardResponse,
   type ClientMessage,
@@ -18,8 +19,8 @@ import {
 } from '@circle/protocol'
 import { AgentHostErrors, AgentLink, RpcError, type JsonRpcId } from './agent-link.js'
 import { parseModelRef } from './model-ref.js'
-import type { NewEvent, Store } from './store.js'
-import { approvalCard, dshResult, questionCard, translateSessionEvent, type PendingTool } from './translate.js'
+import type { NewEvent, OutboxItem, Store } from './store.js'
+import { approvalCard, dshResult, promptBlocks, questionCard, translateSessionEvent, type PendingTool, type PromptAttachment } from './translate.js'
 
 export interface ConversationOptions {
   store: Store
@@ -42,6 +43,8 @@ export interface ClientPeer {
 
 const RECENT_ON_CONNECT = 200
 const MAX_REPLAY = 1000
+/** Saving a large file in the container can take a while over a slow link. */
+const ATTACHMENT_SAVE_TIMEOUT_MS = 120_000
 
 type Phase = 'starting' | 'ready' | 'restarting' | 'unavailable'
 
@@ -239,7 +242,7 @@ export class Conversation {
     if (!this.synced.has(peer)) return this.sendError(peer, 'hello_required', 'send "hello" first')
     switch (message.type) {
       case 'user_message':
-        return this.onUserMessage(peer, message.id, message.text)
+        return this.onUserMessage(peer, message.id, message.text, message.attachments ?? [])
       case 'card_response':
         return this.onCardResponse(peer, message.cardId, message.response)
       case 'abort':
@@ -275,15 +278,21 @@ export class Conversation {
     this.synced.add(peer)
   }
 
-  private onUserMessage(peer: ClientPeer, clientId: string, text: string): void {
+  private onUserMessage(peer: ClientPeer, clientId: string, text: string, attachmentIds: string[]): void {
     const existing = this.store.hasUserMessage(clientId)
     if (existing !== undefined) {
       // A retry of something we already have (e.g. sent again after a reconnect).
       peer.send({ type: 'user_message_accepted', id: clientId, seq: existing, queued: this.store.outbox().some(o => o.clientId === clientId) })
       return
     }
-    const event = this.record({ kind: 'user_message', clientId, text, deviceId: peer.deviceId })
-    this.store.enqueuePrompt({ clientId, text, seq: event.seq })
+    const attachments: Attachment[] = []
+    for (const id of attachmentIds) {
+      const attachment = this.store.getAttachment(id)
+      if (!attachment) return this.sendError(peer, 'unknown_attachment', `attachment ${id} does not exist; upload it again`)
+      attachments.push(attachment)
+    }
+    const event = this.record({ kind: 'user_message', clientId, text, deviceId: peer.deviceId, ...(attachments.length > 0 ? { attachments } : {}) })
+    this.store.enqueuePrompt({ clientId, text, seq: event.seq, attachments: attachmentIds })
     const queued = !(this.agent.connected && this.phase === 'ready')
     peer.send({ type: 'user_message_accepted', id: clientId, seq: event.seq, queued })
     void this.flushOutbox()
@@ -323,8 +332,9 @@ export class Conversation {
         for (const item of this.store.outbox()) {
           if (!this.agent.connected || this.phase !== 'ready') return
           try {
+            const contentBlocks = promptBlocks(item.text, await this.prepareAttachments(item))
             // session/query also understands dsh's native commands (/compact, /plan, /goal ...).
-            await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks: [{ type: 'text', text: item.text }] })
+            await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks })
             this.store.removeFromOutbox(item.clientId)
           } catch (error) {
             const e = error as RpcError
@@ -344,6 +354,35 @@ export class Conversation {
       this.flushing = undefined
     })
     return this.flushing
+  }
+
+  /**
+   * Gets a queued message's attachments ready for the agent: images as bytes, other files
+   * saved in the container first (agent-host answers with the path the model can read).
+   */
+  private async prepareAttachments(item: OutboxItem): Promise<PromptAttachment[]> {
+    const prepared: PromptAttachment[] = []
+    for (const id of item.attachments) {
+      const attachment = this.store.getAttachment(id)
+      const data = this.store.attachmentData(id)
+      if (!attachment || !data) throw new RpcError(-32000, `attachment ${id} is gone`)
+      if (attachment.kind === 'image') {
+        prepared.push({ kind: 'image', name: attachment.name, mimeType: attachment.mimeType, data })
+        continue
+      }
+      let saved: { path?: unknown }
+      try {
+        saved = await this.agent.request('circle/attachment.save', { id, name: attachment.name, data: Buffer.from(data).toString('base64') }, ATTACHMENT_SAVE_TIMEOUT_MS)
+      } catch (error) {
+        const e = error as RpcError
+        // An agent image from before attachments: agent-host passes the method on to dsh, which does not know it.
+        if (e.code === -32601) throw new RpcError(e.code, 'the agent cannot receive files yet; update the agent image')
+        throw error
+      }
+      if (typeof saved?.path !== 'string') throw new RpcError(-32000, 'the agent did not say where it saved the file')
+      prepared.push({ kind: 'file', name: attachment.name, mimeType: attachment.mimeType, size: attachment.size, path: saved.path })
+    }
+    return prepared
   }
 
   private closeCard(cardId: string, reason: 'answered' | 'canceled' | 'aborted', response?: CardResponse, deviceId?: string, undelivered?: unknown): void {
