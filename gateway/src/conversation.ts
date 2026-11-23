@@ -14,13 +14,14 @@ import {
   type ClientMessage,
   type ConversationEvent,
   type ErrorCode,
+  type Reminder,
   type ServerMessage,
   PROTOCOL_VERSION,
 } from '@circle/protocol'
 import { AgentHostErrors, AgentLink, RpcError, type JsonRpcId } from './agent-link.js'
 import { parseModelRef } from './model-ref.js'
 import type { NewEvent, OutboxItem, Store } from './store.js'
-import { approvalCard, dshResult, promptBlocks, questionCard, translateSessionEvent, type PendingTool, type PromptAttachment } from './translate.js'
+import { approvalCard, dshResult, promptBlocks, questionCard, reminderPrompt, translateSessionEvent, type PendingTool, type PromptAttachment } from './translate.js'
 
 export interface ConversationOptions {
   store: Store
@@ -316,6 +317,23 @@ export class Conversation {
     } catch (error) {
       this.sendError(peer, 'agent_unavailable', `could not stop the agent: ${(error as Error).message}`)
     }
+  }
+
+  // ------------------------------------------------------------------ reminders
+
+  /**
+   * A timed reminder came due: record it for every device and hand it to the agent through the
+   * outbox (so it waits there while the agent is away), which tells the user in its own words.
+   */
+  remind(reminder: Reminder, now = Date.now()): void {
+    const event = this.record({ kind: 'reminder_due', reminder })
+    this.store.enqueuePrompt({ clientId: `reminder:${reminder.id}:${reminder.dueAt ?? now}`, text: reminderPrompt(reminder, now), seq: event.seq, attachments: [] })
+    void this.flushOutbox()
+  }
+
+  /** Live, non-history frames (reminder changes) for every synced device. */
+  broadcast(message: ServerMessage): void {
+    for (const peer of this.synced) peer.send(message)
   }
 
   // ------------------------------------------------------------------ helpers

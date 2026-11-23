@@ -1,13 +1,13 @@
 // Single-user mode persistence: one SQLite file (node:sqlite, no native dependency).
 // Holds the server identity, paired devices, one-time setup codes, the conversation event
-// log, cards, prompts waiting for the agent, attachments users sent (bytes included), and
-// connector grants. Device and agent credentials are stored as SHA-256 hashes; connector
+// log, cards, prompts waiting for the agent, attachments users sent (bytes included),
+// connector grants, and the user's reminders. Device and agent credentials are stored as SHA-256 hashes; connector
 // refresh tokens are sealed by connectors.ts.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { Attachment, Card, CardCloseReason, CardResponse, ConversationEvent, DeviceInfo } from '@circle/protocol'
+import type { Attachment, Card, CardCloseReason, CardResponse, ConversationEvent, DeviceInfo, Reminder } from '@circle/protocol'
 
 export const hashSecret = (secret: string) => createHash('sha256').update(secret).digest('hex')
 export const newSecret = (bytes = 32) => randomBytes(bytes).toString('base64url')
@@ -110,6 +110,19 @@ CREATE TABLE IF NOT EXISTS attachments (
   created_at INTEGER NOT NULL,
   data BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reminders (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  notes TEXT,
+  due_date TEXT,
+  due_at INTEGER,
+  completed_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  fired_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS reminders_pending ON reminders (due_at) WHERE completed_at IS NULL AND fired_at IS NULL;
 `
 
 export class Store {
@@ -373,6 +386,49 @@ export class Store {
     return row?.data
   }
 
+  // ------------------------------------------------------------------ reminders
+
+  putReminder(r: Reminder): void {
+    this.db
+      .prepare(
+        `INSERT INTO reminders (id, title, notes, due_date, due_at, completed_at, created_at, updated_at, created_by, fired_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET title = excluded.title, notes = excluded.notes, due_date = excluded.due_date,
+           due_at = excluded.due_at, completed_at = excluded.completed_at, updated_at = excluded.updated_at, fired_at = excluded.fired_at`,
+      )
+      .run(r.id, r.title, r.notes ?? null, r.dueDate ?? null, r.dueAt ?? null, r.completedAt ?? null, r.createdAt, r.updatedAt, r.createdBy, r.firedAt ?? null)
+  }
+
+  getReminder(id: string): Reminder | undefined {
+    const row = this.db.prepare('SELECT * FROM reminders WHERE id = ?').get(id) as ReminderRow | undefined
+    return row && toReminder(row)
+  }
+
+  /** Open reminders (oldest first), then up to `completedLimit` completed ones, newest first. */
+  listReminders(completedLimit: number): Reminder[] {
+    const open = this.db.prepare('SELECT * FROM reminders WHERE completed_at IS NULL ORDER BY created_at').all() as unknown as ReminderRow[]
+    const done = this.db.prepare('SELECT * FROM reminders WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMIT ?').all(completedLimit) as unknown as ReminderRow[]
+    return [...open, ...done].map(toReminder)
+  }
+
+  /** Open timed reminders the agent has not been told about, soonest first. */
+  unfiredReminders(dueBy: number): Reminder[] {
+    const rows = this.db
+      .prepare('SELECT * FROM reminders WHERE completed_at IS NULL AND fired_at IS NULL AND due_at IS NOT NULL AND due_at <= ? ORDER BY due_at')
+      .all(dueBy) as unknown as ReminderRow[]
+    return rows.map(toReminder)
+  }
+
+  /** When the next unfired timed reminder is due, if any. */
+  nextReminderDue(): number | undefined {
+    const row = this.db.prepare('SELECT MIN(due_at) AS at FROM reminders WHERE completed_at IS NULL AND fired_at IS NULL AND due_at IS NOT NULL').get() as { at: number | null }
+    return row.at ?? undefined
+  }
+
+  deleteReminder(id: string): boolean {
+    return this.db.prepare('DELETE FROM reminders WHERE id = ?').run(id).changes === 1
+  }
+
   /** True when a user message with this client id was already recorded (duplicate send). */
   hasUserMessage(clientId: string): number | undefined {
     const row = this.db
@@ -403,6 +459,32 @@ interface AttachmentRow {
   kind: 'image' | 'file'
 }
 const toAttachment = (row: AttachmentRow): Attachment => ({ id: row.id, name: row.name, mimeType: row.mime_type, size: row.size, kind: row.kind })
+
+interface ReminderRow {
+  id: string
+  title: string
+  notes: string | null
+  due_date: string | null
+  due_at: number | null
+  completed_at: number | null
+  created_at: number
+  updated_at: number
+  created_by: 'user' | 'agent'
+  fired_at: number | null
+}
+const toReminder = (row: ReminderRow): Reminder => ({
+  id: row.id,
+  title: row.title,
+  ...(row.notes !== null ? { notes: row.notes } : {}),
+  ...(row.due_date !== null ? { dueDate: row.due_date } : {}),
+  ...(row.due_at !== null ? { dueAt: row.due_at } : {}),
+  completed: row.completed_at !== null,
+  ...(row.completed_at !== null ? { completedAt: row.completed_at } : {}),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  createdBy: row.created_by,
+  ...(row.fired_at !== null ? { firedAt: row.fired_at } : {}),
+})
 
 interface CardRow {
   id: string

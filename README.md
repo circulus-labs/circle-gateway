@@ -15,6 +15,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 - 附件：客户端先上传（`POST /v1/attachments`），消息里带附件 id；图片内联进 `session/query` 交给 dsh，其他文件先让 agent-host 存进工作区（`circle/attachment.save`），再告诉模型路径
 - 设备：设置码配对、每台设备一个凭证（只存哈希）、设备列表和吊销
 - abort：让 agent-host 重启 dsh（dsh 没有取消方法），会话随后恢复
+- 提醒事项（日程）：列表存在网关，设备和 agent（经 agent 入口）读写同一份；带时间的提醒到点时记一条 `reminder_due` 事件，再像用户消息一样经发件箱交给 agent（`<circle-reminder>`），由 agent 提醒用户
 - connectors（现在只有 Gmail）：替用户走 OAuth 授权，保管 refresh token（加密存储）和 OAuth 应用的 client secret，给容器里的插件发短期 access token。多租户模式下这部分应该归 circle-server
 
 不负责：账号体系、计费、容器编排（circle-server）；agent 能力本身（dsh 和 circle-plugins）。
@@ -29,7 +30,8 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `gateway/src/agent-link.ts` | agent 连接上的 JSON-RPC 客户端 |
 | `gateway/src/translate.ts` | dsh ↔ 客户端协议的翻译，包括用户消息和附件变成 dsh 的 content blocks（dsh 升级时主要看这个文件） |
 | `gateway/src/connectors.ts` | connector 目录（含每个工具和它的默认权限）、OAuth 授权（PKCE）、refresh token 的加密存储和刷新、吊销、工具权限 |
-| `gateway/src/store.ts` | SQLite（`node:sqlite`）：设备、设置码、事件、卡片、发件箱、connector 授权和用户改过的工具权限 |
+| `gateway/src/reminders.ts` | 用户的提醒事项（日程）：增删改查、到点时把提醒交给对话（记 `reminder_due`、经发件箱发给 agent） |
+| `gateway/src/store.ts` | SQLite（`node:sqlite`）：设备、设置码、事件、卡片、发件箱、connector 授权和用户改过的工具权限、提醒事项 |
 | `gateway/src/model-ref.ts` | `provider/model` 拆分，复制自 circle-agent `host/src/model-ref.ts`，两边要保持一致 |
 | `gateway/src/chat.ts` | `circle-chat`：开发用的终端客户端 |
 | `compose.yaml` | 自部署：网关 + agent 两个服务 |
@@ -48,8 +50,9 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `POST /v1/attachments?name=`、`GET /v1/attachments/:id` | 上传附件（请求体是文件，最大 20 MB）、下载附件 |
 | `GET /v1/connectors`、`POST /v1/connectors/:id/connect`、`DELETE /v1/connectors/:id` | connector 状态（含每个工具的权限）、开始授权、断开 |
 | `PUT /v1/connectors/:id/tools/:tool` | 改一个工具的权限：`allow` / `ask` / `deny` |
+| `GET /v1/reminders`、`POST /v1/reminders`、`PATCH /v1/reminders/:id`、`DELETE /v1/reminders/:id` | 提醒事项（日程）；agent 入口上同样的接口在 `/v1/agent/reminders`，给 `@circle/dsh-reminders` 插件用 |
 | `GET /v1/oauth/callback` | 提供方授权后浏览器跳回的页面 |
-| `WS /v1/client` | `hello` → `ready` + 补发事件，之后实时推送 `event` / `agent` |
+| `WS /v1/client` | `hello` → `ready` + 补发事件，之后实时推送 `event` / `agent` / `reminder` / `reminder_deleted` |
 
 ## 环境要求
 
