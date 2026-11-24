@@ -1,8 +1,9 @@
 // One user's conversation: the agent connection, the devices watching it, and the glue.
 //
-// Agent side: when the agent connects (or its runtime restarts) the gateway initializes the
-// runtime and resumes the user's single session; dsh notifications become conversation
-// events; dsh requests become cards. Client side: every device sees the same event log;
+// Agent side: when the agent connects (or its runtime restarts) the gateway brings the
+// container's model settings up to date (settings.ts), initializes the runtime with the user's
+// model and resumes the user's single session; dsh notifications become conversation
+// events; dsh requests become cards. A changed model restarts the runtime once it is idle. Client side: every device sees the same event log;
 // user messages go through a persistent outbox so nothing is lost while the agent is away.
 import { randomUUID } from 'node:crypto'
 import {
@@ -14,19 +15,22 @@ import {
   type ClientMessage,
   type ConversationEvent,
   type ErrorCode,
+  type CredentialStatus,
+  type ModelSettings,
   type Reminder,
   type ServerMessage,
   PROTOCOL_VERSION,
 } from '@circle/protocol'
 import { AgentHostErrors, AgentLink, RpcError, type JsonRpcId } from './agent-link.js'
 import { parseModelRef } from './model-ref.js'
+import { SettingsError, type AgentCatalog, type ModelSettingsStore } from './settings.js'
 import type { NewEvent, OutboxItem, Store } from './store.js'
 import { approvalCard, dshResult, promptBlocks, questionCard, reminderPrompt, translateSessionEvent, type PendingTool, type PromptAttachment } from './translate.js'
 
 export interface ConversationOptions {
   store: Store
-  /** `provider/model`. */
-  model: string
+  /** The model the agent runs, its reasoning effort and the user's custom endpoints. */
+  settings: ModelSettingsStore
   /** Working directory inside the agent container. */
   cwd: string
   /** The user's single dsh session. */
@@ -46,6 +50,7 @@ const RECENT_ON_CONNECT = 200
 const MAX_REPLAY = 1000
 /** Saving a large file in the container can take a while over a slow link. */
 const ATTACHMENT_SAVE_TIMEOUT_MS = 120_000
+const SETTINGS_CALL_TIMEOUT_MS = 15_000
 
 type Phase = 'starting' | 'ready' | 'restarting' | 'unavailable'
 
@@ -66,6 +71,21 @@ export class Conversation {
   private flushing: Promise<void> | undefined
   private flushAgain = false
 
+  /** The connected agent-host takes circle/settings.* (false for images that predate them). */
+  private agentSupported = false
+  /** The connected agent's model catalog. */
+  private catalog: AgentCatalog | undefined
+  /** The model and effort the runtime last initialized with, to roll back to if a new one fails. */
+  private lastGood: { model: string; reasoning?: ModelSettings['reasoning'] } | undefined
+  /** Set once we restarted a runtime that another model had initialized; cleared when one initializes. */
+  private autoRestarted = false
+  /** Settings changed during a turn; applied when the agent goes idle. */
+  private pendingApply: { modelChanged: boolean; providersChanged: boolean } | undefined
+  /** Provider keys from config.json waiting for the agent; `onDelivered` runs once all are in. */
+  private pendingCredentials: { values: Record<string, string>; onDelivered: Array<() => void> } | undefined
+  /** The delivery in progress; callers share it instead of sending the same keys twice. */
+  private delivering: Promise<void> | undefined
+
   constructor(private readonly options: ConversationOptions) {
     this.store = options.store
     this.log = options.log
@@ -81,7 +101,7 @@ export class Conversation {
   }
 
   status(): AgentStatus {
-    const model = this.options.model
+    const model = this.options.settings.get().model
     if (!this.agent.connected) return { state: 'offline', model }
     const base = { model, ...(this.detail ? { detail: this.detail } : {}) }
     if (this.phase === 'ready') return { state: this.activity, ...base }
@@ -97,6 +117,8 @@ export class Conversation {
 
   private onAgentDisconnected(): void {
     this.log('agent disconnected')
+    this.agentSupported = false
+    this.catalog = undefined
     this.readyGeneration += 1
     this.phase = 'starting'
     this.detail = undefined
@@ -113,33 +135,55 @@ export class Conversation {
     this.store.clearAllUndelivered()
   }
 
-  /** Initializes the runtime (agent-host caches it) and resumes the user's session. Idempotent. */
+  /**
+   * Brings the container's settings up to date, initializes the runtime (agent-host caches it)
+   * with the user's model and resumes the user's session. Idempotent.
+   */
   private async ensureReady(): Promise<void> {
     const generation = ++this.readyGeneration
     const stale = () => generation !== this.readyGeneration
     this.setPhase('starting')
-    const route = parseModelRef(this.options.model)
+    const synced = await this.syncAgentSettings()
+    if (stale()) return
+    if (synced === 'restarting') return this.setPhase('restarting') // runtime.started brings us back here
+    const settings = this.options.settings.get()
+    const route = parseModelRef(settings.model)
     try {
       await this.agent.request('initialize', {
         cwd: this.options.cwd,
         provider: route.provider,
         model: route.model,
+        ...(settings.reasoning ? { reasoningEffort: settings.reasoning } : {}),
         approvalRequests: true,
         capabilities: { userQuestions: true },
       })
     } catch (error) {
       if (stale()) return
       const e = error as RpcError
-      if (e.code === AgentHostErrors.alreadyInitialized) {
-        this.setPhase('unavailable', `the agent runtime runs a different model than ${this.options.model}; restart the agent container`)
-      } else if (e.code === AgentHostErrors.runtimeUnavailable) {
-        this.setPhase('restarting') // runtime.started will bring us back here
-      } else {
-        this.setPhase('unavailable', `initialize failed: ${e.message}`)
-      }
       this.log(`initialize failed: ${e.message}`)
-      return
+      if (e.code === AgentHostErrors.alreadyInitialized) {
+        // The runtime still runs the previous model (the gateway restarted, or the model changed
+        // while it was away). The gateway owns the model, so restart the runtime, once.
+        if (this.autoRestarted) return this.setPhase('unavailable', `the agent runtime runs a different model than ${settings.model}; restart the agent container`)
+        this.autoRestarted = true
+        this.log(`the runtime runs another model; restarting it for ${settings.model}`)
+        this.agent.request('circle/runtime.restart', undefined, 30_000).catch(() => {})
+        return this.setPhase('restarting')
+      }
+      if (e.code === AgentHostErrors.runtimeUnavailable) return this.setPhase('restarting') // runtime.started will bring us back here
+      const good = this.lastGood
+      if (good && (good.model !== settings.model || good.reasoning !== settings.reasoning)) {
+        // A new model the agent refused: back to the one that worked, so the user keeps an agent.
+        this.log(`rolling back to ${good.model}`)
+        const restored = this.options.settings.rollback(good, e.message)
+        this.broadcast({ type: 'settings', settings: { ...restored, lastError: this.options.settings.lastError() } })
+        this.record({ kind: 'notice', level: 'warning', code: 'model_rejected', data: { model: settings.model, reason: e.message }, text: `The agent could not use ${settings.model} (${e.message}); it is back on ${good.model}.` })
+        return void this.ensureReady()
+      }
+      return this.setPhase('unavailable', `initialize failed: ${e.message}`)
     }
+    this.lastGood = { model: settings.model, ...(settings.reasoning ? { reasoning: settings.reasoning } : {}) }
+    this.autoRestarted = false
     if (stale()) return
     try {
       await this.agent.request('session/resume', { sessionId: this.options.sessionId })
@@ -166,6 +210,7 @@ export class Conversation {
         if (params?.sessionId !== this.options.sessionId) return
         this.activity = params.status === 'running' ? 'running' : 'idle'
         if (this.phase === 'ready') this.broadcastStatus()
+        if (this.activity === 'idle' && this.pendingApply) void this.applySettings(this.pendingApply)
         return
       case 'user-question.cancelled': {
         const card = this.store.openCards().find(c => c.requestId === params?.requestId)
@@ -316,6 +361,157 @@ export class Conversation {
       await this.agent.request('circle/runtime.restart', undefined, 30_000)
     } catch (error) {
       this.sendError(peer, 'agent_unavailable', `could not stop the agent: ${(error as Error).message}`)
+    }
+  }
+
+  // ------------------------------------------------------------------ settings
+
+  /**
+   * Asks agent-host for its settings state and fixes what differs: hands over keys from
+   * config.json and sends the custom endpoints. 'restarting' when that restarts the runtime.
+   * Agent images that predate settings answer -32601 and keep running with their own setup.
+   */
+  private async syncAgentSettings(): Promise<'ok' | 'restarting' | 'legacy'> {
+    let status: { hash?: unknown }
+    try {
+      status = await this.agent.request('circle/settings.status', undefined, SETTINGS_CALL_TIMEOUT_MS)
+    } catch (error) {
+      const e = error as RpcError
+      if (e.code === -32601) {
+        this.agentSupported = false
+        return 'legacy'
+      }
+      // An old agent-host forwards unknown methods to dsh, which may be restarting.
+      if (e.code === AgentHostErrors.runtimeUnavailable) return 'restarting'
+      this.log(`settings status failed: ${e.message}`)
+      return 'legacy'
+    }
+    this.agentSupported = true
+    if (!this.catalog) {
+      try {
+        const catalog = await this.agent.request<AgentCatalog>('circle/models.list', undefined, SETTINGS_CALL_TIMEOUT_MS)
+        if (Array.isArray(catalog?.providers) && catalog.providers.length > 0) this.catalog = catalog
+      } catch (error) {
+        this.log(`model catalog unavailable: ${(error as Error).message}`)
+      }
+    }
+    await this.deliverPendingCredentials()
+    const hash = this.options.settings.agentHash()
+    const routes = this.options.settings.agentRoutes()
+    // A fresh container has no settings file, which means no endpoints: nothing to restart for.
+    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0)) return 'ok'
+    try {
+      const result = await this.agent.request<{ restarting?: boolean }>('circle/settings.apply', { hash, providers: routes }, SETTINGS_CALL_TIMEOUT_MS)
+      this.log('sent the model endpoints to the agent')
+      return result?.restarting ? 'restarting' : 'ok'
+    } catch (error) {
+      this.log(`could not send the model endpoints: ${(error as Error).message}`)
+      return 'ok'
+    }
+  }
+
+  /** Keys from config.json: handed to the agent when it is next connected (now, if it is). */
+  queueCredentials(values: Record<string, string>, onDelivered: () => void): void {
+    if (Object.keys(values).length === 0) return
+    // Merge with keys still waiting, keeping every caller's callback.
+    const pending = (this.pendingCredentials ??= { values: {}, onDelivered: [] })
+    Object.assign(pending.values, values)
+    pending.onDelivered.push(onDelivered)
+    if (this.agent.connected && this.agentSupported) void this.deliverPendingCredentials()
+  }
+
+  private deliverPendingCredentials(): Promise<void> {
+    this.delivering ??= this.deliverOnce().finally(() => {
+      this.delivering = undefined
+    })
+    return this.delivering
+  }
+
+  private async deliverOnce(): Promise<void> {
+    const pending = this.pendingCredentials
+    if (!pending) return
+    for (const [name, value] of Object.entries(pending.values)) {
+      try {
+        await this.agent.request('circle/credentials.set', { name, value }, SETTINGS_CALL_TIMEOUT_MS)
+        if (pending.values[name] === value) delete pending.values[name] // a newer value waits for the next round
+        this.log(`handed ${name} from config.json to the agent`)
+      } catch (error) {
+        this.log(`could not hand ${name} to the agent: ${(error as Error).message}`)
+      }
+    }
+    if (Object.keys(pending.values).length === 0 && this.pendingCredentials === pending) {
+      this.pendingCredentials = undefined
+      for (const done of pending.onDelivered) done()
+    }
+  }
+
+  /** The model catalog of the connected agent, fetched on demand. */
+  async agentCatalog(): Promise<AgentCatalog | undefined> {
+    if (!this.catalog && this.agent.connected && this.agentSupported) {
+      try {
+        const catalog = await this.agent.request<AgentCatalog>('circle/models.list', undefined, SETTINGS_CALL_TIMEOUT_MS)
+        if (Array.isArray(catalog?.providers) && catalog.providers.length > 0) this.catalog = catalog
+      } catch {
+        // stays unknown
+      }
+    }
+    return this.catalog
+  }
+
+  agentSettingsInfo(): { connected: boolean; supported: boolean } {
+    return { connected: this.agent.connected, supported: this.agent.connected && this.agentSupported }
+  }
+
+  /**
+   * Puts changed settings into effect. New endpoints go to agent-host, which restarts the runtime;
+   * a new model alone restarts it here. Either way `runtime.started` initializes the new model.
+   * During a turn this waits until the agent is idle.
+   */
+  async applySettings(change: { modelChanged: boolean; providersChanged: boolean }): Promise<void> {
+    const settings = this.options.settings.get()
+    this.broadcast({ type: 'settings', settings: { ...settings, ...(this.options.settings.lastError() ? { lastError: this.options.settings.lastError() } : {}) } })
+    if (!this.agent.connected) return // the next connection starts with them
+    if (this.activity === 'running') {
+      this.pendingApply = { modelChanged: change.modelChanged || !!this.pendingApply?.modelChanged, providersChanged: change.providersChanged || !!this.pendingApply?.providersChanged }
+      this.log('settings changed during a turn; applying them when it ends')
+      return
+    }
+    this.pendingApply = undefined
+    if (change.providersChanged && this.agentSupported) {
+      const synced = await this.syncAgentSettings()
+      if (synced === 'restarting' || !change.modelChanged) return
+    }
+    if (change.modelChanged) {
+      this.log(`switching the agent to ${settings.model}${settings.reasoning ? ` (reasoning ${settings.reasoning})` : ''}`)
+      try {
+        await this.agent.request('circle/runtime.restart', undefined, 30_000)
+      } catch (error) {
+        this.log(`could not restart the runtime: ${(error as Error).message}`)
+      }
+    }
+  }
+
+  /** Relays a key to the agent's credential store. The value is not logged or kept. */
+  async setCredential(name: string, value: string | undefined): Promise<CredentialStatus> {
+    if (!this.agent.connected) throw new SettingsError(503, 'agent_offline', 'the agent is offline; try again when it is connected')
+    if (!this.agentSupported) throw new SettingsError(501, 'agent_outdated', 'this agent image cannot store keys yet; update circle-agent')
+    try {
+      return value === undefined
+        ? await this.agent.request<CredentialStatus>('circle/credentials.unset', { name }, SETTINGS_CALL_TIMEOUT_MS)
+        : await this.agent.request<CredentialStatus>('circle/credentials.set', { name, value }, SETTINGS_CALL_TIMEOUT_MS)
+    } catch (error) {
+      const e = error as RpcError
+      throw new SettingsError(e.code === -32602 ? 400 : 503, e.code === -32602 ? 'invalid' : 'agent_unavailable', e.message)
+    }
+  }
+
+  async credentialStatus(names: string[]): Promise<Record<string, CredentialStatus> | undefined> {
+    if (!this.agent.connected || !this.agentSupported || names.length === 0) return undefined
+    try {
+      const result = await this.agent.request<{ credentials?: Record<string, CredentialStatus> }>('circle/credentials.status', { names }, SETTINGS_CALL_TIMEOUT_MS)
+      return result?.credentials
+    } catch {
+      return undefined
     }
   }
 

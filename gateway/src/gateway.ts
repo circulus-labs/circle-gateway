@@ -5,6 +5,7 @@
 //                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
 //                             POST /v1/attachments · GET /v1/attachments/:id
 //                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
+//                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
@@ -24,6 +25,9 @@ import {
   WS_SUBPROTOCOL,
   parseClientMessage,
   parseReminderInput,
+  parseSettingsPatch,
+  type CredentialRequest,
+  type SettingsResponse,
   type HistoryResponse,
   type ConnectResponse,
   type ToolPolicyRequest,
@@ -39,13 +43,17 @@ import { AgentCloseCodes } from './agent-link.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
 import { Conversation, type ClientPeer } from './conversation.js'
 import { ReminderNotFound, Reminders } from './reminders.js'
+import { ModelSettingsStore, SettingsError } from './settings.js'
 import { hashSecret, Store } from './store.js'
 
 export interface GatewayOptions {
   store: Store
   /** Plain-text agent credential; only its hash is compared. */
   agentToken: string
+  /** The model (`provider/model`) until settings say otherwise. */
   model: string
+  /** config.json: seeds the settings on install, imported again when its settings change (settings.ts). */
+  configFile?: string
   cwd: string
   sessionId: string
   client: { host: string; port: number }
@@ -70,6 +78,7 @@ export class Gateway {
   readonly conversation: Conversation
   readonly connectors: Connectors
   readonly reminders: Reminders
+  readonly settings: ModelSettingsStore
   private readonly store: Store
   private readonly log: (line: string) => void
   private readonly agentTokenHash: Buffer
@@ -84,9 +93,10 @@ export class Gateway {
     this.log = options.log ?? (() => {})
     this.agentTokenHash = Buffer.from(hashSecret(options.agentToken), 'hex')
     this.connectors = options.connectors ?? new Connectors({ store: options.store, key: randomBytes(32), log: this.log })
+    this.settings = new ModelSettingsStore(options.store, options.model)
     this.conversation = new Conversation({
       store: options.store,
-      model: options.model,
+      settings: this.settings,
       cwd: options.cwd,
       sessionId: options.sessionId,
       keepaliveMs: options.keepaliveMs ?? 30_000,
@@ -108,6 +118,7 @@ export class Gateway {
 
   /** Starts both entry points; resolves with their base URLs. */
   async start(): Promise<{ client: string; agent: string }> {
+    if (this.options.configFile) this.importConfig(this.options.configFile)
     this.clientServer = createServer((req, res) => void this.onClientHttp(req, res).catch(error => this.fail(res, error)))
     this.clientServer.on('upgrade', (req, socket, head) => this.onClientUpgrade(req, socket, head))
     this.agentServer = createServer((req, res) => void this.onAgentHttp(req, res).catch(error => this.fail(res, error)))
@@ -116,6 +127,20 @@ export class Gateway {
     const agent = await listen(this.agentServer, this.options.agent.host, this.options.agent.port)
     this.reminders.start()
     return { client, agent }
+  }
+
+  /** Imports config.json (settings.ts explains when); its keys go to the agent and then leave the file. */
+  private importConfig(path: string): void {
+    const result = this.settings.importFile(path)
+    for (const problem of result.problems) this.log(`config: ${problem}`)
+    if (result.imported) this.log(`config: imported the settings in ${path} (model ${this.settings.get().model})`)
+    const names = Object.keys(result.credentials)
+    if (names.length === 0) return
+    this.log(`config: ${names.join(', ')} will be handed to the agent, then removed from ${path}`)
+    this.conversation.queueCredentials(result.credentials, () => {
+      if (this.settings.stripCredentials(path)) this.log(`config: the agent has the keys; removed them from ${path}`)
+      else this.log(`config: the agent has the keys, but ${path} is not writable; delete its "credentials" yourself`)
+    })
   }
 
   async stop(): Promise<void> {
@@ -234,7 +259,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders'],
+        features: ['reminders', 'settings'],
       }
       return json(res, 200, info)
     }
@@ -286,6 +311,7 @@ export class Gateway {
       })
     }
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
+    if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
     if (route === 'POST /v1/attachments') return this.onUpload(req, res, url, deviceId)
     const download = /^GET \/v1\/attachments\/(att_[\w-]+)$/.exec(route)
     if (download) return this.onDownload(res, download[1]!)
@@ -298,6 +324,65 @@ export class Gateway {
       return json(res, 200, body)
     }
     json(res, 404, { error: 'not found' })
+  }
+
+  /** Model settings, provider keys (relayed to the agent, never stored or logged here) and the model list. */
+  private async onSettings(req: IncomingMessage, res: ServerResponse, route: string, deviceId: string): Promise<void> {
+    try {
+      if (route === 'GET /v1/settings') return json(res, 200, await this.settingsResponse())
+      if (route === 'GET /v1/models') return json(res, 200, this.settings.models(await this.conversation.agentCatalog()))
+      if (route === 'PATCH /v1/settings') {
+        let body: unknown
+        try {
+          body = JSON.parse(await readBody(req))
+        } catch {
+          return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+        }
+        const patch = parseSettingsPatch(body)
+        if ('error' in patch) return json(res, 400, { error: 'invalid', message: patch.error })
+        const change = this.settings.update(patch, await this.conversation.agentCatalog())
+        if (change.modelChanged || change.providersChanged) {
+          this.log(`device ${deviceId} changed the model settings (revision ${change.settings.revision}, model ${change.settings.model})`)
+          await this.conversation.applySettings(change)
+        }
+        return json(res, 200, await this.settingsResponse())
+      }
+      const credential = /^(PUT|DELETE) \/v1\/settings\/credentials\/([\w-]+)$/.exec(route)
+      if (credential) {
+        const name = credential[2]!
+        this.settings.checkCredentialName(name, await this.conversation.agentCatalog())
+        let value: string | undefined
+        if (credential[1] === 'PUT') {
+          let body: Partial<CredentialRequest> | undefined
+          try {
+            body = JSON.parse(await readBody(req)) as Partial<CredentialRequest>
+          } catch {
+            return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+          }
+          if (typeof body?.value !== 'string' || body.value.trim() === '') return json(res, 400, { error: 'invalid', message: 'value must be a non-empty string' })
+          value = body.value
+        }
+        const status = await this.conversation.setCredential(name, value)
+        this.log(`device ${deviceId} ${value === undefined ? 'removed' : 'set'} the key ${name}`)
+        return json(res, 200, status)
+      }
+      return json(res, 404, { error: 'not found' })
+    } catch (error) {
+      if (error instanceof SettingsError) {
+        const body: Record<string, unknown> = { error: error.code, message: error.message }
+        if (error.status === 409) body.settings = await this.settingsResponse()
+        return json(res, error.status, body)
+      }
+      throw error
+    }
+  }
+
+  private async settingsResponse(): Promise<SettingsResponse> {
+    const settings = this.settings.get()
+    const catalog = await this.conversation.agentCatalog()
+    const credentials = await this.conversation.credentialStatus(this.settings.credentialNames(catalog, settings))
+    const lastError = this.settings.lastError()
+    return { ...settings, ...(credentials ? { credentials } : {}), agent: this.conversation.agentSettingsInfo(), ...(lastError ? { lastError } : {}) }
   }
 
   /** The reminders API, shared by devices (`user`) and the agent; `route` is `METHOD /v1/reminders…`. */

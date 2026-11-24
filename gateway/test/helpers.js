@@ -17,8 +17,11 @@ export async function until(check, timeoutMs = 5000) {
   }
 }
 
-/** `connectors`: optional factory `store => Connectors` (the default has no OAuth client). */
-export async function startGateway({ dir, connectors } = {}) {
+/**
+ * `connectors`: optional factory `store => Connectors` (the default has no OAuth client).
+ * `configFile`: a config.json to import on start.
+ */
+export async function startGateway({ dir, connectors, configFile } = {}) {
   const dataDir = dir ?? mkdtempSync(join(tmpdir(), 'circle-gw-'))
   const store = new Store(join(dataDir, 'gateway.db'))
   const lines = []
@@ -33,6 +36,7 @@ export async function startGateway({ dir, connectors } = {}) {
     version: 'test',
     keepaliveMs: 0,
     ...(connectors ? { connectors: connectors(store) } : {}),
+    ...(configFile ? { configFile } : {}),
     log: line => lines.push(line),
   })
   const urls = await gateway.start()
@@ -99,11 +103,22 @@ export async function connectClient(gw, token, { since, subprotocol = false } = 
  * Plays agent-host + dsh: answers initialize (cached per "runtime"), session/resume,
  * session/query (echo; "ask" and "approve" trigger a card), circle/runtime.restart.
  * `hello` sends agent-host's `circle/agent.hello` first, with `runtime.initialized` as given.
+ * `settings` plays an agent-host that takes circle/settings.* (credentials kept in
+ * `state.credentials`, endpoints in `state.settings`) with `catalog` as its model catalog;
+ * `rejectModels` lists models whose initialize fails like dsh's UNKNOWN_MODEL.
  */
-export async function fakeAgent(gw, { token = AGENT_TOKEN, hello } = {}) {
+export const CATALOG = {
+  source: 'test',
+  providers: [
+    { id: 'openai', name: 'OpenAI', key: 'OPENAI_API_KEY', models: [{ id: 'gpt-6-luna', name: 'GPT-6 Luna', reasoning: true, efforts: ['off', 'low', 'medium', 'high'] }, { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', reasoning: true, efforts: ['low', 'high'] }] },
+    { id: 'deepseek-official', name: 'DeepSeek', key: 'DEEPSEEK_API_KEY', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }] },
+  ],
+}
+
+export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = false, catalog = CATALOG, rejectModels = [] } = {}) {
   const ws = new WebSocket(gw.agentWs, { headers: { authorization: `Bearer ${token}` } })
   const { inbox, next } = inboxOf(ws)
-  const state = { initialized: 0, resumed: 0, queries: [], blocks: [], saved: [], answers: [], runtime: 1 }
+  const state = { initialized: 0, resumed: 0, queries: [], blocks: [], saved: [], answers: [], runtime: 1, inits: [], settings: null, settingsHash: null, credentials: {}, applies: 0, initializedWith: null }
   let nextReq = 1
   const send = frame => ws.send(JSON.stringify({ jsonrpc: '2.0', ...frame }))
   const notify = (method, params) => send({ method, params })
@@ -120,9 +135,16 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello } = {}) {
     if (frame.method === undefined) return
     const reply = result => send({ id: frame.id, result })
     switch (frame.method) {
-      case 'initialize':
+      case 'initialize': {
+        const key = JSON.stringify(frame.params)
+        state.inits.push(frame.params)
+        if (rejectModels.includes(frame.params.model)) return send({ id: frame.id, error: { code: -32602, message: `UNKNOWN_MODEL: ${frame.params.model}` } })
+        // Like agent-host: one initialize per runtime process.
+        if (state.initializedWith !== null && state.initializedWith !== key) return send({ id: frame.id, error: { code: -32002, message: 'runtime is already initialized with different parameters' } })
+        state.initializedWith = key
         state.initialized += 1
         return reply({ serverInfo: { name: 'deepseek-harness-sdk-runtime', version: 'fake' } })
+      }
       case 'session/resume':
         state.resumed += 1
         return send({ id: frame.id, error: { code: -32602, message: 'session not found' } })
@@ -157,16 +179,49 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello } = {}) {
         state.saved.push({ id, name, bytes: Buffer.from(data, 'base64') })
         return reply({ path: `/workspace/attachments/${id}/${name}` })
       }
+      case 'circle/settings.status':
+        if (!settings) break
+        return reply({ features: ['settings', 'credentials', 'models'], hash: state.settingsHash })
+      case 'circle/settings.apply': {
+        if (!settings) break
+        const changed = frame.params.hash !== state.settingsHash
+        state.settingsHash = frame.params.hash
+        state.settings = frame.params.providers
+        if (changed) state.applies += 1
+        reply({ changed, restarting: changed })
+        if (changed) restart()
+        return
+      }
+      case 'circle/credentials.set':
+        if (!settings) break
+        state.credentials[frame.params.name] = frame.params.value
+        return reply({ configured: true, source: 'store', hint: `…${frame.params.value.slice(-4)}` })
+      case 'circle/credentials.unset':
+        if (!settings) break
+        delete state.credentials[frame.params.name]
+        return reply({ configured: false })
+      case 'circle/credentials.status': {
+        if (!settings) break
+        const out = {}
+        for (const name of frame.params.names) out[name] = state.credentials[name] ? { configured: true, source: 'store', hint: `…${state.credentials[name].slice(-4)}` } : { configured: false }
+        return reply({ credentials: out })
+      }
+      case 'circle/models.list':
+        if (!settings) break
+        return reply(catalog)
       case 'circle/runtime.restart':
         reply({})
+        restart()
+        return
+    }
+    return send({ id: frame.id, error: { code: -32601, message: `no ${frame.method}` } })
+  })
+  function restart() {
+        state.initializedWith = null
         state.runtime += 1
         notify('circle/runtime.exited', { code: 0, signal: null, requested: true })
         setTimeout(() => notify('circle/runtime.started', { restarts: state.runtime - 1 }), 20)
-        return
-      default:
-        return send({ id: frame.id, error: { code: -32601, message: `no ${frame.method}` } })
-    }
-  })
+  }
   const opened = new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject) })
   const closed = new Promise(resolve => ws.once('close', code => resolve(code)))
   await opened.catch(() => {})
