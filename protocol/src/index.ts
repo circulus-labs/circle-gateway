@@ -175,6 +175,11 @@ export type ConversationEvent = EventBase &
       }
     | { kind: 'card'; card: Card }
     | { kind: 'card_closed'; cardId: string; reason: CardCloseReason; response?: CardResponse; deviceId?: string }
+    /**
+     * A timed reminder came due. The gateway also hands it to the agent (queued like a user
+     * message while the agent is away), which tells the user in its own words.
+     */
+    | { kind: 'reminder_due'; reminder: Reminder }
     | {
         kind: 'notice'
         level: 'info' | 'warning'
@@ -254,6 +259,9 @@ export type ServerMessage =
       /** True when the agent is not ready; the gateway delivers it once the agent is back. */
       queued: boolean
     }
+  /** A reminder was added or changed (by any device or the agent). Not history: refetch GET /v1/reminders after `ready`. */
+  | { type: 'reminder'; reminder: Reminder }
+  | { type: 'reminder_deleted'; id: string }
   | { type: 'error'; code: ErrorCode; message: string }
   | { type: 'pong' }
 
@@ -271,7 +279,15 @@ export interface InfoResponse {
   version: string
   protocol: number
   pairing: Array<'setup-code'>
+  /**
+   * Optional features this server has; clients show the matching panels (sidebar entries) only
+   * when listed. Absent on older gateways, which means none.
+   */
+  features?: Feature[]
 }
+
+/** - reminders: the user's reminders (GET /v1/reminders …), the 日程 panel */
+export type Feature = 'reminders'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -367,6 +383,94 @@ export interface HistoryResponse {
   latestSeq: number
   /** True when more events exist after the last one returned. */
   more: boolean
+}
+
+// ---------------------------------------------------------------------------
+// Reminders: the user's to-do list, kept by the gateway so every device (and the agent, through
+// the same API on the agent entry) sees it even while the agent is away.
+// ---------------------------------------------------------------------------
+
+/**
+ * One reminder. Undated, due on a day (`dueDate`), or due at a moment (`dueAt`); never both.
+ * When a `dueAt` comes, the gateway records a `reminder_due` event and tells the agent.
+ */
+export interface Reminder {
+  /** `rem_…`, assigned by the gateway. */
+  id: string
+  title: string
+  notes?: string
+  /** Due on this calendar day, no time of day: `YYYY-MM-DD`. */
+  dueDate?: string
+  /** Due at this moment (epoch ms). */
+  dueAt?: number
+  completed: boolean
+  completedAt?: number
+  createdAt: number
+  updatedAt: number
+  createdBy: 'user' | 'agent'
+  /** When the gateway told the agent this reminder was due. Cleared when `dueAt` changes. */
+  firedAt?: number
+}
+
+/**
+ * POST /v1/reminders (auth) creates one (`title` required) and answers it (201); PATCH
+ * /v1/reminders/:id changes the given fields (`null` clears notes / dueDate / dueAt) and
+ * answers the result; DELETE /v1/reminders/:id removes it. Setting `dueDate` clears `dueAt`
+ * and the other way round. The agent uses the same shapes on /v1/agent/reminders.
+ */
+export interface ReminderInput {
+  title?: string
+  notes?: string | null
+  dueDate?: string | null
+  dueAt?: number | null
+  completed?: boolean
+}
+
+/** GET /v1/reminders (auth): every open reminder, then the most recently completed ones. */
+export interface RemindersResponse {
+  reminders: Reminder[]
+}
+
+export const REMINDER_TITLE_LIMIT = 500
+export const REMINDER_NOTES_LIMIT = 4000
+
+/** Validates a reminder body. `create` requires a title. Returns an error string instead of throwing. */
+export function parseReminderInput(value: unknown, mode: 'create' | 'update'): ReminderInput | { error: string } {
+  if (!isObject(value)) return { error: 'send a JSON object' }
+  const input: ReminderInput = {}
+  if (value.title !== undefined) {
+    if (typeof value.title !== 'string' || value.title.trim() === '') return { error: 'title must be a non-empty string' }
+    if (value.title.length > REMINDER_TITLE_LIMIT) return { error: `title can be up to ${REMINDER_TITLE_LIMIT} characters` }
+    input.title = value.title.trim()
+  } else if (mode === 'create') return { error: 'title is required' }
+  if (value.notes !== undefined) {
+    if (value.notes !== null && typeof value.notes !== 'string') return { error: 'notes must be a string or null' }
+    if (typeof value.notes === 'string' && value.notes.length > REMINDER_NOTES_LIMIT) return { error: `notes can be up to ${REMINDER_NOTES_LIMIT} characters` }
+    input.notes = typeof value.notes === 'string' && value.notes.trim() !== '' ? value.notes : null
+  }
+  if (value.dueDate !== undefined) {
+    if (value.dueDate !== null && !(typeof value.dueDate === 'string' && isCalendarDate(value.dueDate))) return { error: 'dueDate must be YYYY-MM-DD or null' }
+    input.dueDate = value.dueDate as string | null
+  }
+  if (value.dueAt !== undefined) {
+    if (value.dueAt !== null && !(Number.isSafeInteger(value.dueAt) && (value.dueAt as number) > 0)) return { error: 'dueAt must be epoch milliseconds or null' }
+    input.dueAt = value.dueAt as number | null
+  }
+  if (typeof input.dueDate === 'string' && typeof input.dueAt === 'number') return { error: 'give dueDate or dueAt, not both' }
+  if (value.completed !== undefined) {
+    if (typeof value.completed !== 'boolean') return { error: 'completed must be true or false' }
+    input.completed = value.completed
+  }
+  return input
+}
+
+/** A real calendar day written as YYYY-MM-DD. */
+export function isCalendarDate(text: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text)
+  if (!match) return false
+  const [y, m, d] = [Number(match[1]), Number(match[2]), Number(match[3])]
+  const date = new Date(Date.UTC(y, m - 1, d))
+  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d
 }
 
 /**

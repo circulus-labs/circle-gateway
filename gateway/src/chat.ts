@@ -142,6 +142,9 @@ async function chat(): Promise<void> {
         }
         break
       }
+      case 'reminder_due':
+        console.log(dim(`  ⏰ ${event.reminder.title}`))
+        break
       case 'notice':
         console.log(dim(`  [${event.level}] ${event.text}`))
         break
@@ -182,6 +185,8 @@ async function chat(): Promise<void> {
         console.log(`! ${message.code}: ${message.message}`)
         if (oneShot) process.exit(1)
         break
+      case 'reminder':
+      case 'reminder_deleted':
       case 'pong':
         break
     }

@@ -4,10 +4,12 @@
 //                             GET /v1/connectors · POST /v1/connectors/:id/connect · DELETE /v1/connectors/:id
 //                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
 //                             POST /v1/attachments · GET /v1/attachments/:id
+//                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
 //                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
+//                             GET/POST /v1/agent/reminders · PATCH/DELETE /v1/agent/reminders/:id
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -21,18 +23,22 @@ import {
   WS_AUTH_PREFIX,
   WS_SUBPROTOCOL,
   parseClientMessage,
+  parseReminderInput,
   type HistoryResponse,
   type ConnectResponse,
   type ToolPolicyRequest,
   type ConnectorsResponse,
   type InfoResponse,
   type PairResponse,
+  type Reminder,
+  type RemindersResponse,
   type ServerMessage,
   type UploadAttachmentResponse,
 } from '@circle/protocol'
 import { AgentCloseCodes } from './agent-link.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
 import { Conversation, type ClientPeer } from './conversation.js'
+import { ReminderNotFound, Reminders } from './reminders.js'
 import { hashSecret, Store } from './store.js'
 
 export interface GatewayOptions {
@@ -63,6 +69,7 @@ const PAIR_FAILURE_WINDOW_MS = 10 * 60_000
 export class Gateway {
   readonly conversation: Conversation
   readonly connectors: Connectors
+  readonly reminders: Reminders
   private readonly store: Store
   private readonly log: (line: string) => void
   private readonly agentTokenHash: Buffer
@@ -85,6 +92,12 @@ export class Gateway {
       keepaliveMs: options.keepaliveMs ?? 30_000,
       log: this.log,
     })
+    this.reminders = new Reminders({
+      store: options.store,
+      log: this.log,
+      onChange: (reminder, deleted) => this.conversation.broadcast(deleted ? { type: 'reminder_deleted', id: reminder.id } : { type: 'reminder', reminder }),
+      onDue: reminder => this.conversation.remind(reminder),
+    })
     this.clientWss = new WebSocketServer({
       noServer: true,
       maxPayload: 4 * 1024 * 1024,
@@ -101,10 +114,12 @@ export class Gateway {
     this.agentServer.on('upgrade', (req, socket, head) => this.onAgentUpgrade(req, socket, head))
     const client = await listen(this.clientServer, this.options.client.host, this.options.client.port)
     const agent = await listen(this.agentServer, this.options.agent.host, this.options.agent.port)
+    this.reminders.start()
     return { client, agent }
   }
 
   async stop(): Promise<void> {
+    this.reminders.stop()
     for (const ws of this.clientWss.clients) ws.close(1012, 'gateway restarting')
     this.conversation.agent.close(1012, 'gateway restarting')
     for (const ws of this.agentWss.clients) ws.terminate()
@@ -137,6 +152,7 @@ export class Gateway {
     if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
+    if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
     json(res, 404, { error: 'not found' })
   }
 
@@ -203,7 +219,7 @@ export class Gateway {
     // Clients authenticate with a bearer token, never cookies, so any origin may call the API.
     res.setHeader('access-control-allow-origin', '*')
     res.setHeader('access-control-allow-headers', 'authorization, content-type')
-    res.setHeader('access-control-allow-methods', 'GET, POST, PUT, DELETE, OPTIONS')
+    res.setHeader('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
     if (req.method === 'OPTIONS') return void res.writeHead(204).end()
 
     const url = new URL(req.url ?? '/', 'http://gateway')
@@ -218,6 +234,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
+        features: ['reminders'],
       }
       return json(res, 200, info)
     }
@@ -268,6 +285,7 @@ export class Gateway {
         return { ok: true }
       })
     }
+    if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
     if (route === 'POST /v1/attachments') return this.onUpload(req, res, url, deviceId)
     const download = /^GET \/v1\/attachments\/(att_[\w-]+)$/.exec(route)
     if (download) return this.onDownload(res, download[1]!)
@@ -280,6 +298,35 @@ export class Gateway {
       return json(res, 200, body)
     }
     json(res, 404, { error: 'not found' })
+  }
+
+  /** The reminders API, shared by devices (`user`) and the agent; `route` is `METHOD /v1/reminders…`. */
+  private async onReminders(req: IncomingMessage, res: ServerResponse, route: string, by: Reminder['createdBy']): Promise<void> {
+    if (route === 'GET /v1/reminders') {
+      const body: RemindersResponse = { reminders: this.reminders.list() }
+      return json(res, 200, body)
+    }
+    const one = /^(PATCH|DELETE) \/v1\/reminders\/(rem_[\w-]+)$/.exec(route)
+    if (route !== 'POST /v1/reminders' && !one) return json(res, 404, { error: 'not found' })
+    try {
+      if (one?.[1] === 'DELETE') {
+        this.reminders.remove(one[2]!)
+        return json(res, 200, { ok: true })
+      }
+      let body: unknown
+      try {
+        body = JSON.parse(await readBody(req))
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      const input = parseReminderInput(body, one ? 'update' : 'create')
+      if ('error' in input) return json(res, 400, { error: 'invalid', message: input.error })
+      if (one) return json(res, 200, this.reminders.update(one[2]!, input))
+      return json(res, 201, this.reminders.create(input, by))
+    } catch (error) {
+      if (error instanceof ReminderNotFound) return json(res, 404, { error: 'not_found', message: error.message })
+      throw error
+    }
   }
 
   private async onPair(req: IncomingMessage, res: ServerResponse): Promise<void> {

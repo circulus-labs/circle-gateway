@@ -1,7 +1,7 @@
 // dsh <-> Circle client protocol. Pure functions over dsh's wire shapes (see
 // @deepseek-ai/dsh-sdk-protocol, dsh-session's SessionEventMap, dsh-user-questions), so
 // that when dsh changes, this is the file to update.
-import { TOOL_OUTPUT_LIMIT, type ApprovalCard, type QuestionCard, type QuestionItem } from '@circle/protocol'
+import { TOOL_OUTPUT_LIMIT, type ApprovalCard, type QuestionCard, type QuestionItem, type Reminder } from '@circle/protocol'
 import type { NewEvent } from './store.js'
 
 /** dsh content block, reduced to what the gateway reads. */
@@ -122,6 +122,34 @@ function humanSize(bytes: number): string {
 }
 
 /** dsh `user-question/ask` params -> question card. */
+/**
+ * What the agent receives when a timed reminder comes due. It arrives in the user's turn slot,
+ * so it says plainly that the user did not type it; the agent tells the user in its own words.
+ */
+export function reminderPrompt(reminder: Reminder, now: number): string {
+  const lines = [
+    `<circle-reminder id="${reminder.id}" due="${localTime(reminder.dueAt ?? now)}">`,
+    `Title: ${reminder.title}`,
+    ...(reminder.notes ? [`Notes: ${reminder.notes}`] : []),
+    '</circle-reminder>',
+    "This is not a message from the user: one of the user's reminders in Circle's 日程 list just came due" +
+      (reminder.dueAt !== undefined && now - reminder.dueAt > 5 * 60_000 ? ` (it was due at ${localTime(reminder.dueAt)}; the notice is late)` : '') +
+      '. Remind the user now in a short, natural message in their language. If there is something useful you can do for it right away, offer it or do it; ' +
+      "don't mark it completed unless the user says so, and don't add a new reminder for it.",
+  ]
+  return lines.join('\n')
+}
+
+/** `2026-11-25 14:00 (UTC+08:00)` in the gateway's time zone. */
+export function localTime(at: number): string {
+  const d = new Date(at)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const offset = -d.getTimezoneOffset()
+  const sign = offset >= 0 ? '+' : '-'
+  const abs = Math.abs(offset)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} (UTC${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)})`
+}
+
 export function questionCard(id: string, params: any, now: number): QuestionCard {
   const questions: QuestionItem[] = (Array.isArray(params?.questions) ? params.questions : []).map((q: any) => ({
     id: String(q.id),
