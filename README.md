@@ -35,6 +35,8 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `gateway/src/model-ref.ts` | `provider/model` 拆分，复制自 circle-agent `host/src/model-ref.ts`，两边要保持一致 |
 | `gateway/src/chat.ts` | `circle-chat`：开发用的终端客户端 |
 | `compose.yaml` | 自部署：网关 + agent 两个服务 |
+| `setup.sh` | 自部署配置：交互式或用参数选模型、填 key 等，写进 `config/config.json` 和 `.env` 后启动 compose |
+| `gateway/src/settings.ts` | 模型设置：存储和校验、`config.json` 导入、发给 agent 的自定义端点 |
 | `secrets/` | 自部署时放 OAuth 应用的 JSON（不进 git，也不进镜像），只读挂进网关 |
 
 ## 客户端协议速览
@@ -51,8 +53,11 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `GET /v1/connectors`、`POST /v1/connectors/:id/connect`、`DELETE /v1/connectors/:id` | connector 状态（含每个工具的权限）、开始授权、断开 |
 | `PUT /v1/connectors/:id/tools/:tool` | 改一个工具的权限：`allow` / `ask` / `deny` |
 | `GET /v1/reminders`、`POST /v1/reminders`、`PATCH /v1/reminders/:id`、`DELETE /v1/reminders/:id` | 提醒事项（日程）；agent 入口上同样的接口在 `/v1/agent/reminders`，给 `@circle/dsh-reminders` 插件用 |
+| `GET /v1/settings`、`PATCH /v1/settings` | 模型设置：模型、推理强度、自定义端点、各家 key 的状态；改的时候带上 `revision`，过期了返回 409 |
+| `PUT /v1/settings/credentials/:name`、`DELETE …` | 设置或删除一个 key：原样转给 agent 的凭证库，网关不保存、不记日志，只返回状态 |
+| `GET /v1/models` | agent 能用的供应商和模型（含价格、上下文长度、可选的推理强度） |
 | `GET /v1/oauth/callback` | 提供方授权后浏览器跳回的页面 |
-| `WS /v1/client` | `hello` → `ready` + 补发事件，之后实时推送 `event` / `agent` / `reminder` / `reminder_deleted` |
+| `WS /v1/client` | `hello` → `ready` + 补发事件，之后实时推送 `event` / `agent` / `reminder` / `reminder_deleted` / `settings` |
 
 ## 环境要求
 
@@ -74,19 +79,35 @@ pnpm test
 测试用一个假的 agent（按 dsh 的线上格式应答）连进网关，覆盖：配对和鉴权、离线排队后送达、卡片多端显示且先答者生效、断线答卡后重新送达、按游标补发、abort、凭证吊销、网关重启后数据还在。
 附件的测试：上传鉴权、按文件头判断图片（扩展名是 .png 但内容不是图片的算普通文件）、文件名去掉目录、超过 20 MB 返回 413、图片内联和文件先存进容器、只有附件的消息、未知附件 id 被拒、旧 agent 镜像收不了文件时的送达失败提示、排队中的附件在网关重启后照样送达、旧数据库自动加列。
 connector 的测试用一个假的 Google：授权链接的参数、伪造或重放的 `state` 被拒、PKCE 校验、refresh token 在数据库文件里是密文、只有 agent 凭证能取 token、并发刷新只刷一次、授权被撤销后变成 `expired`、断开时吊销、日志里没有 token、用户拒绝授权、授权后查不到账号时吊销刚拿到的授权；工具权限的默认值、修改、非法值、旧授权标成 `outdated`、断开后设置还在。
-22 个测试都显示 `✔` 即通过。
+模型设置的测试：`config.json` 导入（key 交给 agent 后从文件删掉，交接只发生一次；文件没变时设备的修改保留；改了文件再导入；坏文件不影响现有设置），按 agent 的模型目录校验模型和推理强度，`revision` 冲突返回 409，换模型时重启运行时并带上新的推理强度，回复中途的修改等空闲后生效，自定义端点下发给 agent，key 只转发不落盘、不进日志，agent 拒绝的模型自动回滚，运行时用的模型不对时自动重启，旧 agent 镜像照常工作。
+35 个测试都显示 `✔` 即通过。
 
 ### 2. 自部署 + 真实模型
 
-```bash
-cp .env.example .env
-```
-
-在 `.env` 里填好 `DEEPSEEK_API_KEY`（只会传给 agent 容器，网关拿不到）。agent 凭证不用填：网关首次启动时自己生成，通过共享卷交给 agent。
+用 `setup.sh` 选模型、填 key，然后它执行 `docker compose up -d --build`：
 
 ```bash
-docker compose up -d --build
+./setup.sh
 ```
+
+它会逐项询问：模型供应商（OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter 等，或者任意 OpenAI 兼容的自定义端点）、模型 id、API key（输入时不回显）、推理强度、端口、时区。也可以全用参数，不问任何问题：
+
+```bash
+./setup.sh --model openai/gpt-6-luna --key "$OPENAI_API_KEY" -y
+```
+
+```bash
+./setup.sh --model ollama/qwen3:8b --base-url http://host.docker.internal:11434/v1 -y
+```
+
+`./setup.sh --help` 列出全部参数；`--no-start` 只写配置不启动。它写两个文件：
+
+- **`config/config.json`**：模型、推理强度、自定义端点和 key（格式见 [config.example.json](config.example.json)，也可以手写）。网关每次启动时读它：内容和上次导入时不一样才导入，所以改文件能生效，而文件不动时客户端里做的修改一直有效。里面的 `credentials` 只用一次：网关把 key 交给 agent 容器的凭证库，交接成功后从文件里删掉；网关自己不保存 key。
+- **`.env`**：只放部署参数（端口、时区、agent 镜像）。旧版放在 `.env` 里的 key 会被搬进 `config.json`，`.env` 里那几行会被注释掉。
+
+装好以后，模型、推理强度、key 和自定义端点都在客户端的 **设置 → 模型** 里改，所有设备看到的是同一份设置。key 只能写入不能读出，界面上最多显示末 4 位。换模型时，如果 agent 正在回复，会等这轮结束，再重启 dsh 运行时（几秒钟，会话保留）；如果 agent 拒绝新模型，会自动换回上一个能用的模型，并在对话里提示。
+
+agent 凭证不用填：网关首次启动时自己生成，通过共享卷交给 agent。默认模型是 `openai/gpt-6-luna`。模型命名、供应商列表和 key 的存放方式见 circle-agent README 的「模型」。
 
 ```bash
 docker compose logs gateway
@@ -171,8 +192,11 @@ agent 镜像里要有 Gmail 插件（circle-plugins 的 `gmail/`，`pnpm image` 
 ### 排错
 
 - `agent` 日志里反复出现 `could not reach gateway: gateway answered HTTP 401`：agent 凭证对不上。最常见的原因是 `.env` 里带着 `CIRCLE_AGENT_TOKEN`（比如从 circle-agent 复制过来的），它优先于网关生成的凭证文件。删掉这一行后 `docker compose up -d`。
-- 状态一直是 `unavailable`，说明 "runs a different model"：改了 `CIRCLE_MODEL`，但 agent 里的 dsh 已经用旧模型初始化过。运行 `docker compose restart agent`。
-- `turn failed [AUTH]`：模型 key 无效，改 `.env` 后 `docker compose up -d`。
+- 网关日志里有 `rolling back to …`：agent 拒绝了新选的模型（比如 catalog 里没有），已经换回原来的模型，原因写在客户端 设置 → 模型 顶部。
+- 网关日志里有 `config: …` 开头的问题：`config.json` 写错了，这次没导入，现有设置不变。改好后 `docker compose restart gateway`。
+- 网关日志里有 `could not hand … to the agent`：key 没交给 agent（通常是 agent 不在线），`config.json` 里的 key 会保留到交接成功为止。
+- `turn failed [AUTH]`：模型 key 无效，在客户端 设置 → 模型 里更换（或者写进 `config.json` 的 `credentials` 后 `docker compose restart gateway`）。
+- `turn failed [MISSING_CREDENTIAL]`：所选供应商的 key 没设置，报错里会写出变量名。
 - 连接器页里 Gmail 显示"未配置"：网关没读到 OAuth 应用，看 `docker compose logs gateway` 里 `Google connectors` 那一行；文件放好后要 `docker compose up -d gateway`。
 - Google 页面报 `access_denied` 或"尚未完成 Google 验证流程"：账号不在 OAuth 同意屏幕的测试用户里。
 - 授权后的页面显示"没有连上"，提示 `Gmail API has not been used in project …`：到 Cloud Console 启用 Gmail API，过几分钟再点连接（这次 Google 给的授权网关已经吊销了，不会留在你的账号里）。
@@ -187,7 +211,8 @@ agent 镜像里要有 Gmail 插件（circle-plugins 的 `gmail/`，`pnpm image` 
 | `GATEWAY_AGENT_HOST` / `_PORT` | `127.0.0.1:8081`（`0.0.0.0:8081`） | agent 入口，不要发布到公网 |
 | `GATEWAY_AGENT_TOKEN` | — | agent 凭证；或者用下一项 |
 | `GATEWAY_AGENT_TOKEN_FILE` | — | 存 agent 凭证的文件，不存在时生成 |
-| `CIRCLE_MODEL` | `deepseek/deepseek-flash` | `provider/model`，见 circle-agent 的「模型命名」 |
+| `CIRCLE_MODEL` | `openai/gpt-6-luna` | 还没有任何设置时的模型（`provider/model`）；之后以 `config.json` 和客户端的设置为准 |
+| `GATEWAY_CONFIG_FILE` | —（compose 里是 `/run/circle-config/config.json`，即 `./config/config.json`） | 安装用的配置，见「自部署 + 真实模型」；目录要可写，网关才能在交接后删掉里面的 key |
 | `CIRCLE_WORKSPACE` | `/workspace` | agent 容器里的工作目录 |
 | `CIRCLE_SESSION` | `main` | 用户唯一的 dsh 会话 id |
 | `GATEWAY_SETUP_CODE_TTL_HOURS` | `24` | 设置码有效期 |

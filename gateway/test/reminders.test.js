@@ -22,7 +22,7 @@ test('devices and the agent share one reminder list, with live updates', async (
   const gw = await startGateway()
   try {
     const info = await (await fetch(`${gw.http}/v1/info`)).json()
-    assert.deepEqual(info.features, ['reminders'])
+    assert.deepEqual(info.features, ['reminders', 'settings'])
 
     const { token } = await pair(gw)
     const user = call(gw.http, token)

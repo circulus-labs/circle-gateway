@@ -196,8 +196,9 @@ export type ConversationEventKind = ConversationEvent['kind']
 /**
  * - backlog_dropped: some agent updates were lost while the gateway was disconnected (`count`)
  * - delivery_failed: the agent refused a user message (`clientId`, `reason`)
+ * - model_rejected: the agent could not use a newly chosen model and is back on the previous one (`model`, `reason`)
  */
-export type NoticeCode = 'backlog_dropped' | 'delivery_failed'
+export type NoticeCode = 'backlog_dropped' | 'delivery_failed' | 'model_rejected'
 
 // ---------------------------------------------------------------------------
 // Client -> gateway
@@ -262,6 +263,8 @@ export type ServerMessage =
   /** A reminder was added or changed (by any device or the agent). Not history: refetch GET /v1/reminders after `ready`. */
   | { type: 'reminder'; reminder: Reminder }
   | { type: 'reminder_deleted'; id: string }
+  /** The model settings changed (from any device, a config.json import, or a rollback). Not history. */
+  | { type: 'settings'; settings: ModelSettings & { lastError?: string } }
   | { type: 'error'; code: ErrorCode; message: string }
   | { type: 'pong' }
 
@@ -286,8 +289,11 @@ export interface InfoResponse {
   features?: Feature[]
 }
 
-/** - reminders: the user's reminders (GET /v1/reminders …), the 日程 panel */
-export type Feature = 'reminders'
+/**
+ * - reminders: the user's reminders (GET /v1/reminders …), the 日程 panel
+ * - settings: model settings (GET/PATCH /v1/settings, provider keys, GET /v1/models), the 模型 settings pane
+ */
+export type Feature = 'reminders' | 'settings'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -383,6 +389,181 @@ export interface HistoryResponse {
   latestSeq: number
   /** True when more events exist after the last one returned. */
   more: boolean
+}
+
+// ---------------------------------------------------------------------------
+// Settings: which model the agent runs, the user's own provider endpoints, and provider keys.
+// The gateway keeps the settings (seeded from config.json on install, then changed by any
+// device) and passes them to the agent. Keys go straight through to the agent container's
+// credential store: the gateway does not keep them and no API returns them.
+// ---------------------------------------------------------------------------
+
+export const REASONING_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
+
+/** Wire protocols a custom endpoint can speak. */
+export const CUSTOM_PROVIDER_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'] as const
+export type CustomProviderApi = (typeof CUSTOM_PROVIDER_APIS)[number]
+
+/** Route ids of custom endpoints: lowercase, e.g. `ollama`, `my-proxy`. */
+export const CUSTOM_PROVIDER_ID = /^[a-z][a-z0-9-]{0,31}$/
+
+/** An endpoint the user added (Ollama, vLLM, LM Studio, SiliconFlow, a proxy...). */
+export interface CustomProvider {
+  /** Display name. */
+  name: string
+  api: CustomProviderApi
+  /** e.g. http://host.docker.internal:11434/v1 (the agent runs in a container). */
+  baseURL: string
+  /** Model ids the endpoint serves. */
+  models: string[]
+  /** Whether requests carry a key (set it as credential `customKeyName(id)`); local servers often need none. */
+  requiresKey: boolean
+  /** Defaults 128000 and 8192. */
+  contextWindow?: number
+  maxTokens?: number
+}
+
+/** The credential name of a custom endpoint's key. */
+export function customKeyName(id: string): string {
+  return `CUSTOM_${id.toUpperCase().replaceAll('-', '_')}_API_KEY`
+}
+
+export interface ModelSettings {
+  /** Bumped on every change. Send it back with PATCH; a stale one gets 409. */
+  revision: number
+  /** `provider/model`. */
+  model: string
+  /** Absent: the model's own default. */
+  reasoning?: ReasoningEffort
+  /** Keyed by route id. */
+  providers: Record<string, CustomProvider>
+}
+
+export interface CredentialStatus {
+  configured: boolean
+  /** `store`: set through Circle. `env`: from the agent container's environment (the deployer's). */
+  source?: 'store' | 'env'
+  /** The last 4 characters, when the key is long enough. */
+  hint?: string
+}
+
+/** GET /v1/settings (auth); also the answer to PATCH. */
+export interface SettingsResponse extends ModelSettings {
+  /** Key states by credential name; absent while the agent is offline or cannot report them. */
+  credentials?: Record<string, CredentialStatus>
+  agent: {
+    connected: boolean
+    /** False: the agent image predates settings; update it to set keys and endpoints. */
+    supported: boolean
+  }
+  /** Why the last change did not take: the agent refused the model, and the previous one is back. */
+  lastError?: string
+}
+
+/** PATCH /v1/settings (auth). Only the fields given change; `providers` entries set to null are removed. */
+export interface SettingsPatch {
+  revision: number
+  model?: string
+  /** null: back to the model's default. */
+  reasoning?: ReasoningEffort | null
+  providers?: Record<string, CustomProvider | null>
+}
+
+/** PUT /v1/settings/credentials/:name (auth). DELETE removes it. Both answer a CredentialStatus. */
+export interface CredentialRequest {
+  value: string
+}
+
+export interface ModelInfo {
+  id: string
+  name: string
+  contextWindow?: number
+  maxTokens?: number
+  input?: Array<'text' | 'image'>
+  reasoning?: boolean
+  /** Reasoning efforts the model takes, least to most. */
+  efforts?: ReasoningEffort[]
+  /** USD per million tokens. */
+  cost?: { input: number; output: number }
+}
+
+export interface ProviderInfo {
+  /** The `provider` half of a model reference. */
+  id: string
+  name: string
+  /** Credential name of its key; absent when it needs none. */
+  keyName?: string
+  custom: boolean
+  models: ModelInfo[]
+}
+
+/** GET /v1/models (auth): what the agent can run. `complete` is false while the agent's catalog is unknown (offline, old image). */
+export interface ModelsResponse {
+  providers: ProviderInfo[]
+  complete: boolean
+}
+
+const isPositiveInt = (v: unknown, max: number) => typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= max
+
+/** Validates a custom endpoint. Returns it normalized, or an error string. */
+export function parseCustomProvider(id: string, value: unknown): CustomProvider | { error: string } {
+  if (!CUSTOM_PROVIDER_ID.test(id)) return { error: `endpoint id "${id}" must be lowercase letters, digits and "-", starting with a letter` }
+  if (!isObject(value)) return { error: `endpoint ${id} must be an object` }
+  const name = typeof value.name === 'string' && value.name.trim() !== '' ? value.name.trim().slice(0, 60) : id
+  const api = value.api ?? 'openai-completions'
+  if (!CUSTOM_PROVIDER_APIS.includes(api as CustomProviderApi)) return { error: `endpoint ${id}: api must be one of ${CUSTOM_PROVIDER_APIS.join(', ')}` }
+  let baseURL: URL
+  try {
+    baseURL = new URL(String(value.baseURL ?? ''))
+  } catch {
+    return { error: `endpoint ${id}: baseURL must be a URL` }
+  }
+  if (baseURL.protocol !== 'http:' && baseURL.protocol !== 'https:') return { error: `endpoint ${id}: baseURL must be http(s)` }
+  if (baseURL.username || baseURL.password) return { error: `endpoint ${id}: put the key in its credential, not in the URL` }
+  const models = Array.isArray(value.models) ? value.models.map(m => (typeof m === 'string' ? m.trim() : '')).filter(m => m !== '') : []
+  if (models.length === 0 || models.length > 100 || models.some(m => m.length > 200 || /\s/.test(m))) return { error: `endpoint ${id}: list 1 to 100 model ids (no spaces)` }
+  if (value.requiresKey !== undefined && typeof value.requiresKey !== 'boolean') return { error: `endpoint ${id}: requiresKey must be true or false` }
+  if (value.contextWindow !== undefined && !isPositiveInt(value.contextWindow, 100_000_000)) return { error: `endpoint ${id}: contextWindow must be a positive integer` }
+  if (value.maxTokens !== undefined && !isPositiveInt(value.maxTokens, 10_000_000)) return { error: `endpoint ${id}: maxTokens must be a positive integer` }
+  return {
+    name,
+    api: api as CustomProviderApi,
+    baseURL: baseURL.toString().replace(/\/+$/, ''),
+    models: [...new Set(models)],
+    requiresKey: value.requiresKey ?? true,
+    ...(value.contextWindow !== undefined ? { contextWindow: value.contextWindow as number } : {}),
+    ...(value.maxTokens !== undefined ? { maxTokens: value.maxTokens as number } : {}),
+  }
+}
+
+/** Validates the shape of a PATCH /v1/settings body (the gateway checks the model against the agent's catalog). */
+export function parseSettingsPatch(value: unknown): SettingsPatch | { error: string } {
+  if (!isObject(value)) return { error: 'send a JSON object' }
+  if (typeof value.revision !== 'number' || !Number.isInteger(value.revision)) return { error: 'revision is required (from GET /v1/settings)' }
+  const patch: SettingsPatch = { revision: value.revision }
+  if (value.model !== undefined) {
+    if (typeof value.model !== 'string' || value.model.trim() === '' || value.model.length > 200) return { error: 'model must be "provider/model"' }
+    patch.model = value.model.trim()
+  }
+  if (value.reasoning !== undefined) {
+    if (value.reasoning !== null && !REASONING_EFFORTS.includes(value.reasoning as ReasoningEffort)) return { error: `reasoning must be one of ${REASONING_EFFORTS.join(', ')}, or null` }
+    patch.reasoning = value.reasoning as ReasoningEffort | null
+  }
+  if (value.providers !== undefined) {
+    if (!isObject(value.providers)) return { error: 'providers must be an object' }
+    patch.providers = {}
+    for (const [id, entry] of Object.entries(value.providers)) {
+      if (entry === null) {
+        patch.providers[id] = null
+        continue
+      }
+      const parsed = parseCustomProvider(id, entry)
+      if ('error' in parsed) return parsed
+      patch.providers[id] = parsed
+    }
+  }
+  return patch
 }
 
 // ---------------------------------------------------------------------------

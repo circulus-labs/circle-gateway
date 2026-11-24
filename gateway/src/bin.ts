@@ -10,7 +10,9 @@
 //   GATEWAY_AGENT_HOST/PORT (127.0.0.1:8081)   agent entry
 //   GATEWAY_AGENT_TOKEN                    agent credential, or
 //   GATEWAY_AGENT_TOKEN_FILE               file holding it; generated on first start when missing
-//   CIRCLE_MODEL (deepseek/deepseek-flash) CIRCLE_WORKSPACE (/workspace)  CIRCLE_SESSION (main)
+//   CIRCLE_MODEL (openai/gpt-6-luna)      the model until settings (config.json or a device) say otherwise
+//   GATEWAY_CONFIG_FILE                    config.json: settings and provider keys for install (see settings.ts)
+//   CIRCLE_WORKSPACE (/workspace)  CIRCLE_SESSION (main)
 //   GATEWAY_SETUP_CODE_TTL_HOURS (24)
 //   GATEWAY_GOOGLE_OAUTH_CLIENT_FILE       OAuth client JSON from Google Cloud Console (enables Gmail)
 //   GATEWAY_SECRET_KEY_FILE (<data>/secret.key)  key sealing connector grants; generated when missing
@@ -70,6 +72,7 @@ const gateway = new Gateway({
   store,
   agentToken: agentToken(),
   model,
+  ...(env.GATEWAY_CONFIG_FILE ? { configFile: env.GATEWAY_CONFIG_FILE } : {}),
   cwd: env.CIRCLE_WORKSPACE ?? '/workspace',
   sessionId: env.CIRCLE_SESSION ?? 'main',
   client: { host: env.GATEWAY_CLIENT_HOST ?? '127.0.0.1', port: Number(env.GATEWAY_CLIENT_PORT ?? 8080) },

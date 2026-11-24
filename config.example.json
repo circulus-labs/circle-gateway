@@ -1,0 +1,16 @@
+{
+  "model": "openai/gpt-6-luna",
+  "reasoning": "low",
+  "providers": {
+    "ollama": {
+      "name": "Ollama",
+      "api": "openai-completions",
+      "baseURL": "http://host.docker.internal:11434/v1",
+      "models": ["qwen3:8b", "llama3.2"],
+      "requiresKey": false
+    }
+  },
+  "credentials": {
+    "OPENAI_API_KEY": "sk-..."
+  }
+}
