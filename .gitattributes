@@ -1,0 +1,2 @@
+# Keep line endings LF in the repository, whatever the platform commits from.
+* text=auto eol=lf
