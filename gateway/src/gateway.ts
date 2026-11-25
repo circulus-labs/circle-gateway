@@ -4,6 +4,7 @@
 //                             GET /v1/connectors · POST /v1/connectors/:id/connect · DELETE /v1/connectors/:id
 //                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
 //                             GET /v1/plugins · PUT /v1/plugins/:id (on / off) · PUT /v1/plugins/:id/tools/:tool
+//                             PUT/DELETE /v1/plugins/:id/keys/:name (relayed to the agent's credential store)
 //                             POST /v1/attachments · GET /v1/attachments/:id
 //                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
 //                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
@@ -266,6 +267,36 @@ export class Gateway {
     }
   }
 
+  /** A plugin's key: checked against the catalog, then relayed like a model key (never kept here). */
+  private async onPluginKey(req: IncomingMessage, res: ServerResponse, deviceId: string, method: 'PUT' | 'DELETE', id: string, name: string): Promise<void> {
+    try {
+      this.plugins.checkKey(id, name)
+    } catch (error) {
+      if (!(error instanceof PluginError)) throw error
+      return json(res, 404, { error: error.code, message: error.message })
+    }
+    let value: string | undefined
+    if (method === 'PUT') {
+      let body: Partial<CredentialRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<CredentialRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      if (typeof body?.value !== 'string' || body.value.trim() === '') return json(res, 400, { error: 'invalid', message: 'value must be a non-empty string' })
+      value = body.value.trim()
+    }
+    try {
+      await this.conversation.setCredential(name, value)
+    } catch (error) {
+      if (!(error instanceof SettingsError)) throw error
+      return json(res, error.status, { error: error.code, message: error.message })
+    }
+    this.log(`device ${deviceId} ${value === undefined ? 'removed' : 'set'} the key ${name} for plugin ${id}`)
+    const keys = await this.conversation.credentialStatus(this.plugins.keyNames())
+    return json(res, 200, this.plugins.get(id, keys))
+  }
+
   private pluginCall(res: ServerResponse, run: () => unknown): void {
     try {
       json(res, 200, run())
@@ -395,9 +426,11 @@ export class Gateway {
       })
     }
     if (route === 'GET /v1/plugins') {
-      const body: PluginsResponse = { plugins: this.plugins.list() }
+      const body: PluginsResponse = { plugins: this.plugins.list(await this.conversation.credentialStatus(this.plugins.keyNames())) }
       return json(res, 200, body)
     }
+    const pluginKey = /^(PUT|DELETE) \/v1\/plugins\/([\w-]+)\/keys\/([\w-]+)$/.exec(route)
+    if (pluginKey) return this.onPluginKey(req, res, deviceId, pluginKey[1] as 'PUT' | 'DELETE', pluginKey[2]!, pluginKey[3]!)
     const pluginTool = /^PUT \/v1\/plugins\/([\w-]+)\/tools\/([\w-]+)$/.exec(route)
     const pluginSwitch = /^PUT \/v1\/plugins\/([\w-]+)$/.exec(route)
     if (pluginTool || pluginSwitch) {
@@ -407,8 +440,10 @@ export class Gateway {
       } catch {
         return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
       }
+      // The answer replaces the client's copy of the plugin, so it carries the key states too.
+      const keys = await this.conversation.credentialStatus(this.plugins.keyNames())
       return this.pluginCall(res, () =>
-        pluginTool ? this.plugins.setPolicy(pluginTool[1]!, pluginTool[2]!, body?.policy) : this.plugins.setEnabled(pluginSwitch![1]!, body?.enabled),
+        pluginTool ? this.plugins.setPolicy(pluginTool[1]!, pluginTool[2]!, body?.policy, keys) : this.plugins.setEnabled(pluginSwitch![1]!, body?.enabled, keys),
       )
     }
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')

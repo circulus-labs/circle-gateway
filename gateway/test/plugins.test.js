@@ -2,7 +2,7 @@
 // the gateway and read by the plugins over the agent entry.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { AGENT_TOKEN, pair, startGateway } from './helpers.js'
+import { AGENT_TOKEN, fakeAgent, pair, startGateway, until } from './helpers.js'
 
 const auth = token => ({ authorization: `Bearer ${token}` })
 
@@ -95,5 +95,68 @@ test('plugins: tool policies and the switch change, validate, persist, and reach
   } catch (error) {
     await gw.stop().catch(() => {})
     throw error
+  }
+})
+
+test("plugins: keys go to the agent's credential store, write-only, only names the plugin declares", async () => {
+  const FAKE_KEY = 'test-placeholder-not-a-real-key-1234'
+  const gw = await startGateway()
+  try {
+    const { token } = await pair(gw)
+    const call = (method, path, body) =>
+      fetch(`${gw.http}/v1/plugins/${path}`, {
+        method,
+        headers: { ...auth(token), 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      })
+    const papers = async () => (await (await fetch(`${gw.http}/v1/plugins`, { headers: auth(token) })).json()).plugins.find(p => p.id === 'papers')
+
+    // Declared keys are listed; with the agent offline there is no status, and setting one fails.
+    const offline = await papers()
+    assert.deepEqual(offline.keys.map(k => k.name), ['OPENALEX_API_KEY', 'SEMANTIC_SCHOLAR_API_KEY'])
+    assert.ok(offline.keys.every(k => k.title && k.description && k.url?.startsWith('https://') && k.status === undefined))
+    const reminders = (await (await fetch(`${gw.http}/v1/plugins`, { headers: auth(token) })).json()).plugins.find(p => p.id === 'reminders')
+    assert.deepEqual(reminders.keys, [])
+    assert.equal((await call('PUT', 'papers/keys/OPENALEX_API_KEY', { value: FAKE_KEY })).status, 503)
+
+    const agent = await fakeAgent(gw, { settings: true })
+    await until(() => gw.gateway.conversation.status().state === 'idle')
+
+    // Set: relayed to the agent, answered with the plugin's info, the value never echoed or logged.
+    const set = await call('PUT', 'papers/keys/OPENALEX_API_KEY', { value: `  ${FAKE_KEY}  ` })
+    assert.equal(set.status, 200)
+    const text = await set.text()
+    assert.ok(!text.includes(FAKE_KEY), 'the value is not sent back')
+    const key = JSON.parse(text).keys.find(k => k.name === 'OPENALEX_API_KEY')
+    assert.deepEqual(key.status, { configured: true, source: 'store', hint: '…1234' })
+    assert.equal(agent.state.credentials.OPENALEX_API_KEY, FAKE_KEY, 'trimmed, then relayed')
+    assert.ok(!gw.lines.join('\n').includes(FAKE_KEY), 'the key never reaches the log')
+    assert.ok(!JSON.stringify([...gw.store.pluginToolPolicies('papers')]).includes(FAKE_KEY))
+    assert.equal((await papers()).keys.find(k => k.name === 'SEMANTIC_SCHOLAR_API_KEY').status.configured, false)
+
+    // Switching the plugin or changing a tool answers the whole plugin, key states included,
+    // since the client replaces its copy with the answer.
+    const switched = await (await call('PUT', 'papers', { enabled: false })).json()
+    assert.equal(switched.keys.find(k => k.name === 'OPENALEX_API_KEY').status?.configured, true)
+    const changed = await (await call('PUT', 'papers/tools/papers_search', { policy: 'ask' })).json()
+    assert.equal(changed.keys.find(k => k.name === 'OPENALEX_API_KEY').status?.hint, '…1234')
+    await call('PUT', 'papers', { enabled: true })
+    await call('PUT', 'papers/tools/papers_search', { policy: 'allow' })
+
+    // Only names the plugin declares; a value is required.
+    assert.equal((await call('PUT', 'papers/keys/OPENAI_API_KEY', { value: FAKE_KEY })).status, 404)
+    assert.equal((await call('PUT', 'reminders/keys/OPENALEX_API_KEY', { value: FAKE_KEY })).status, 404)
+    assert.equal((await call('PUT', 'papers/keys/OPENALEX_API_KEY', { value: '   ' })).status, 400)
+    assert.equal(agent.state.credentials.OPENAI_API_KEY, undefined)
+    assert.equal((await fetch(`${gw.http}/v1/plugins/papers/keys/OPENALEX_API_KEY`, { method: 'DELETE' })).status, 401)
+
+    // Remove.
+    const removed = await call('DELETE', 'papers/keys/OPENALEX_API_KEY')
+    assert.equal(removed.status, 200)
+    assert.equal((await removed.json()).keys.find(k => k.name === 'OPENALEX_API_KEY').status.configured, false)
+    assert.equal(agent.state.credentials.OPENALEX_API_KEY, undefined)
+    agent.close()
+  } finally {
+    await gw.stop()
   }
 })

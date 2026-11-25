@@ -394,6 +394,24 @@ export interface PluginInfo {
   /** Off: the agent gets none of its tools (the tool policies are kept). */
   enabled: boolean
   tools: ConnectorTool[]
+  /** API keys for outside services the plugin calls (e.g. OpenAlex for 文献); may be empty. */
+  keys: PluginKey[]
+}
+/**
+ * One key a plugin can use. The value goes to the agent's credential store, like a model
+ * provider's key (`PUT /v1/plugins/:id/keys/:name` with a CredentialRequest): write-only, and
+ * never kept by the gateway.
+ */
+export interface PluginKey {
+  /** The credential name the plugin reads, e.g. `OPENALEX_API_KEY`. */
+  name: string
+  title: string
+  /** What it unlocks, and what happens without it. */
+  description: string
+  /** Where to get one. */
+  url?: string
+  /** Absent while the agent is offline or cannot report it. */
+  status?: CredentialStatus
 }
 export interface PluginsResponse {
   plugins: PluginInfo[]

@@ -2,7 +2,11 @@
 // account, such as 文献 (papers) and 日程 (reminders). Each can be turned off, and each tool set to
 // allow / ask / deny, like a connector's tools. The gateway only keeps the settings; the plugin
 // reads them over the agent entry (`GET /v1/agent/plugins`) and enforces them before each call.
-import type { AgentPlugin, ConnectorTool, PluginInfo, ToolPolicy } from '@circle/protocol'
+//
+// A plugin may also list API keys for outside services it calls. Those are not kept here: the
+// gateway relays them to the agent's credential store (as with model keys), where the plugin
+// reads them; this catalog only says which names a plugin may set.
+import type { AgentPlugin, ConnectorTool, CredentialStatus, PluginInfo, PluginKey, ToolPolicy } from '@circle/protocol'
 import type { Store } from './store.js'
 
 /** A tool the plugin registers. Names must match the plugin's TOOLS table (circle-plugins). */
@@ -19,6 +23,8 @@ interface CatalogEntry {
   name: string
   description: string
   tools: CatalogTool[]
+  /** Credential names the plugin reads (e.g. OPENALEX_API_KEY). Must match the plugin. */
+  keys: Array<Omit<PluginKey, 'status'>>
 }
 
 // The defaults keep what the agent did before plugins had settings: `allow` runs a read tool
@@ -38,6 +44,20 @@ export const PLUGIN_CATALOG: readonly CatalogEntry[] = [
       { name: 'papers_save_note', title: '存阅读笔记', description: '把精读或讨论存成笔记，同名笔记会被替换', access: 'write', defaultPolicy: 'allow' },
       { name: 'papers_save_translation', title: '存译文', description: '把中英对照译文存进文献库', access: 'write', defaultPolicy: 'allow' },
     ],
+    keys: [
+      {
+        name: 'OPENALEX_API_KEY',
+        title: 'OpenAlex',
+        description: '找论文时多搜一个库：OpenAlex 收录最广，人文社科、专著和书的章节也有。免费申请；不填就跳过 OpenAlex。',
+        url: 'https://openalex.org/settings/api',
+      },
+      {
+        name: 'SEMANTIC_SCHOLAR_API_KEY',
+        title: 'Semantic Scholar',
+        description: '可选：让 Semantic Scholar 的搜索更稳定，不容易被限流。不填也能用。',
+        url: 'https://www.semanticscholar.org/product/api#api-key-form',
+      },
+    ],
   },
   {
     id: 'reminders',
@@ -49,6 +69,7 @@ export const PLUGIN_CATALOG: readonly CatalogEntry[] = [
       { name: 'reminders_update', title: '修改日程', description: '改时间、改内容或标为完成', access: 'write', defaultPolicy: 'allow' },
       { name: 'reminders_delete', title: '删除日程', description: '删掉一条提醒事项，删了不能恢复', access: 'delete', defaultPolicy: 'ask' },
     ],
+    keys: [],
   },
 ]
 
@@ -71,28 +92,45 @@ export class Plugins {
     private readonly log: (line: string) => void = () => {},
   ) {}
 
-  list(): PluginInfo[] {
-    return PLUGIN_CATALOG.map(entry => this.info(entry))
+  /** Every plugin; `keys` are the agent's key states by name (absent while it is offline). */
+  list(keys?: Record<string, CredentialStatus>): PluginInfo[] {
+    return PLUGIN_CATALOG.map(entry => this.info(entry, keys))
   }
 
-  /** Turns a plugin on or off; answers its updated info. */
-  setEnabled(id: string, enabled: unknown): PluginInfo {
+  /** One plugin's info, with key states. */
+  get(id: string, keys?: Record<string, CredentialStatus>): PluginInfo {
+    return this.info(this.entry(id), keys)
+  }
+
+  /** Every key name any plugin declares, to ask the agent for their states. */
+  keyNames(): string[] {
+    return PLUGIN_CATALOG.flatMap(entry => entry.keys.map(k => k.name))
+  }
+
+  /** Checks that a plugin declares this key, so a device cannot write arbitrary credentials here. */
+  checkKey(id: string, name: string): void {
+    const entry = this.entry(id)
+    if (!entry.keys.some(k => k.name === name)) throw new PluginError('unknown', `${entry.name} 没有 ${name} 这个 key。`)
+  }
+
+  /** Turns a plugin on or off; answers its updated info (with `keys`' states, so the answer can replace the whole plugin). */
+  setEnabled(id: string, enabled: unknown, keys?: Record<string, CredentialStatus>): PluginInfo {
     const entry = this.entry(id)
     if (typeof enabled !== 'boolean') throw new PluginError('invalid', 'enabled 只能是 true 或 false。')
     this.store.setPluginEnabled(id, enabled)
     this.log(`plugin ${id} ${enabled ? 'on' : 'off'}`)
-    return this.info(entry)
+    return this.info(entry, keys)
   }
 
-  /** Sets how one tool may run (see ToolPolicy); answers the plugin's updated info. */
-  setPolicy(id: string, tool: string, policy: unknown): PluginInfo {
+  /** Sets how one tool may run (see ToolPolicy); answers the plugin's updated info, like setEnabled. */
+  setPolicy(id: string, tool: string, policy: unknown, keys?: Record<string, CredentialStatus>): PluginInfo {
     const entry = this.entry(id)
     const spec = entry.tools.find(t => t.name === tool)
     if (!spec) throw new PluginError('unknown', `${entry.name} 没有 ${tool} 这个工具。`)
     if (!POLICIES.includes(policy as ToolPolicy)) throw new PluginError('invalid', 'policy 只能是 allow、ask 或 deny。')
     this.store.setPluginToolPolicy(id, tool, policy === spec.defaultPolicy ? undefined : (policy as ToolPolicy))
     this.log(`plugin ${id}: ${tool} set to ${policy}`)
-    return this.info(entry)
+    return this.info(entry, keys)
   }
 
   /** Every plugin's switch and tool policies, for the plugins in the agent. */
@@ -103,7 +141,7 @@ export class Plugins {
     })
   }
 
-  private info(entry: CatalogEntry): PluginInfo {
+  private info(entry: CatalogEntry, keys?: Record<string, CredentialStatus>): PluginInfo {
     const chosen = this.store.pluginToolPolicies(entry.id)
     return {
       id: entry.id,
@@ -114,6 +152,7 @@ export class Plugins {
         const stored = chosen.get(tool.name) as ToolPolicy | undefined
         return { ...tool, policy: stored && POLICIES.includes(stored) ? stored : tool.defaultPolicy }
       }),
+      keys: entry.keys.map(key => (keys?.[key.name] ? { ...key, status: keys[key.name]! } : { ...key })),
     }
   }
 

@@ -55,6 +55,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `GET /v1/connectors`、`POST /v1/connectors/:id/connect`、`DELETE /v1/connectors/:id` | connector 状态（含每个工具的权限）、开始授权、断开 |
 | `PUT /v1/connectors/:id/tools/:tool` | 改一个工具的权限：`allow` / `ask` / `deny` |
 | `GET /v1/plugins`、`PUT /v1/plugins/:id`、`PUT /v1/plugins/:id/tools/:tool` | agent 自带插件（文献、日程）的列表、开关、每个工具的权限；插件从 `GET /v1/agent/plugins` 读取并执行 |
+| `PUT/DELETE /v1/plugins/:id/keys/:name` | 插件的外部服务 key（比如文献的 OpenAlex），和模型的 key 一样转给 agent 的凭证库，网关不保存 |
 | `GET /v1/reminders`、`POST /v1/reminders`、`PATCH /v1/reminders/:id`、`DELETE /v1/reminders/:id` | 提醒事项（日程）；agent 入口上同样的接口在 `/v1/agent/reminders`，给 `@circle/dsh-reminders` 插件用 |
 | `GET /v1/settings`、`PATCH /v1/settings` | 模型设置：模型、推理强度、自定义端点、各家 key 的状态；改的时候带上 `revision`，过期了返回 409 |
 | `PUT /v1/settings/credentials/:name`、`DELETE …` | 设置或删除一个 key：原样转给 agent 的凭证库，网关不保存、不记日志，只返回状态 |
