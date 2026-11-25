@@ -6,11 +6,14 @@
 //                             POST /v1/attachments · GET /v1/attachments/:id
 //                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
 //                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
+//                             GET /v1/papers · GET /v1/papers/:id/pdf · GET /v1/papers/documents/:kind/:name
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
 //                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
 //                             GET/POST /v1/agent/reminders · PATCH/DELETE /v1/agent/reminders/:id
+//                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
+//                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -20,14 +23,23 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import {
   ATTACHMENT_SIZE_LIMIT,
   IMAGE_MIME_TYPES,
+  PAPER_DOCUMENT_KINDS,
+  PAPER_DOCUMENT_LIMIT,
+  PAPER_DOCUMENT_NAME,
+  PAPER_ID,
+  PAPER_PDF_LIMIT,
   PROTOCOL_VERSION,
   WS_AUTH_PREFIX,
   WS_SUBPROTOCOL,
   parseClientMessage,
+  parsePaperDocumentInput,
+  parsePaperInput,
   parseReminderInput,
   parseSettingsPatch,
   type CredentialRequest,
   type SettingsResponse,
+  type PaperDocumentKind,
+  type PapersResponse,
   type HistoryResponse,
   type ConnectResponse,
   type ToolPolicyRequest,
@@ -178,7 +190,62 @@ export class Gateway {
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
     if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
+    if (route.startsWith(`${req.method} /v1/agent/papers/`)) return this.onAgentPapers(req, res, route)
     json(res, 404, { error: 'not found' })
+  }
+
+  /** The agent mirrors its paper library here (see @circle/protocol, Papers). Every change tells devices to refetch. */
+  private async onAgentPapers(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    try {
+      await this.agentPapers(req, res, route)
+    } catch (error) {
+      if ((error as Error).message !== 'body too large') throw error
+      json(res, 413, { error: 'too_large', message: 'the body is too large' })
+    }
+  }
+
+  private async agentPapers(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    const doc = /^(PUT|DELETE) \/v1\/agent\/papers\/documents\/([a-z]+)\/([^/]+)$/.exec(route)
+    if (doc) {
+      const kind = doc[2] as PaperDocumentKind
+      const name = safeDecode(doc[3]!)
+      if (!PAPER_DOCUMENT_KINDS.includes(kind) || !name || !PAPER_DOCUMENT_NAME.test(name)) return json(res, 400, { error: 'invalid', message: 'unknown document kind or bad name' })
+      if (doc[1] === 'DELETE') {
+        this.store.deletePaperDocument(kind, name)
+        this.papersChanged()
+        return json(res, 200, { ok: true })
+      }
+      const input = parsePaperDocumentInput(await readJson(req, PAPER_DOCUMENT_LIMIT))
+      if ('error' in input) return json(res, 400, { error: 'invalid', message: input.error })
+      const info = this.store.putPaperDocument(kind, name, input)
+      this.papersChanged()
+      return json(res, 200, info)
+    }
+    const pdf = /^PUT \/v1\/agent\/papers\/(p\d+)\/pdf$/.exec(route)
+    if (pdf) {
+      if (!PAPER_ID.test(pdf[1]!)) return json(res, 400, { error: 'invalid', message: 'bad paper id' })
+      const data = await readBytes(req, PAPER_PDF_LIMIT)
+      if (!data.subarray(0, 1024).toString('latin1').includes('%PDF-')) return json(res, 400, { error: 'invalid', message: 'not a PDF' })
+      if (!this.store.putPaperPdf(pdf[1]!, data)) return json(res, 404, { error: 'not_found', message: `paper ${pdf[1]} does not exist; PUT its details first` })
+      this.papersChanged()
+      return json(res, 200, this.store.getPaper(pdf[1]!))
+    }
+    const one = /^(PUT|DELETE) \/v1\/agent\/papers\/(p\d+)$/.exec(route)
+    if (!one || !PAPER_ID.test(one[2]!)) return json(res, 404, { error: 'not found' })
+    if (one[1] === 'DELETE') {
+      this.store.deletePaper(one[2]!)
+      this.papersChanged()
+      return json(res, 200, { ok: true })
+    }
+    const input = parsePaperInput(await readJson(req, MAX_BODY))
+    if ('error' in input) return json(res, 400, { error: 'invalid', message: input.error })
+    const paper = this.store.putPaper(one[2]!, input)
+    this.papersChanged()
+    json(res, 200, paper)
+  }
+
+  private papersChanged(): void {
+    this.conversation.broadcast({ type: 'papers_changed' })
   }
 
   /** Runs a connector operation, mapping ConnectorError to its status and code. */
@@ -259,7 +326,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'settings'],
+        features: ['reminders', 'settings', 'papers'],
       }
       return json(res, 200, info)
     }
@@ -312,6 +379,19 @@ export class Gateway {
     }
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
     if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
+    if (route === 'GET /v1/papers') {
+      const body: PapersResponse = { papers: this.store.listPapers(), documents: this.store.listPaperDocuments() }
+      return json(res, 200, body)
+    }
+    const paperPdf = /^GET \/v1\/papers\/(p\d+)\/pdf$/.exec(route)
+    if (paperPdf) return this.onPaperPdf(res, paperPdf[1]!)
+    const paperDoc = /^GET \/v1\/papers\/documents\/([a-z]+)\/([^/]+)$/.exec(route)
+    if (paperDoc) {
+      const kind = paperDoc[1] as PaperDocumentKind
+      const name = safeDecode(paperDoc[2]!)
+      const found = PAPER_DOCUMENT_KINDS.includes(kind) && name ? this.store.getPaperDocument(kind, name) : undefined
+      return found ? json(res, 200, found) : json(res, 404, { error: 'not_found', message: 'no such note or translation' })
+    }
     if (route === 'POST /v1/attachments') return this.onUpload(req, res, url, deviceId)
     const download = /^GET \/v1\/attachments\/(att_[\w-]+)$/.exec(route)
     if (download) return this.onDownload(res, download[1]!)
@@ -480,6 +560,22 @@ export class Gateway {
     res.end(data)
   }
 
+  /** A paper's PDF, to show in the client's reader. */
+  private onPaperPdf(res: ServerResponse, id: string): void {
+    const paper = this.store.getPaper(id)
+    const data = paper && this.store.paperPdf(id)
+    if (!paper || !data) return json(res, 404, { error: 'not_found', message: paper ? 'the PDF has not arrived yet' : `no paper ${id}` })
+    res.writeHead(200, {
+      'content-type': 'application/pdf',
+      'content-length': String(data.length),
+      'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(`${paper.title.slice(0, 120)}.pdf`)}`,
+      'content-security-policy': 'sandbox',
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'private, no-cache',
+    })
+    res.end(data)
+  }
+
   /** The provider sends the user's browser here after consent; answer with a page they can close. */
   private async onOAuthCallback(url: URL, res: ServerResponse): Promise<void> {
     try {
@@ -572,6 +668,25 @@ function readBytes(req: IncomingMessage, limit: number): Promise<Buffer> {
     req.on('end', () => resolve(Buffer.concat(chunks)))
     req.on('error', reject)
   })
+}
+
+/** A JSON body up to `limit` bytes; undefined when it is not JSON (the parsers then say what is wrong). */
+async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
+  const data = await readBytes(req, limit)
+  try {
+    return JSON.parse(data.toString('utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+/** decodeURIComponent that answers undefined for malformed escapes. */
+function safeDecode(text: string): string | undefined {
+  try {
+    return decodeURIComponent(text)
+  } catch {
+    return undefined
+  }
 }
 
 /** A display name from the client: no directories, no control characters, not too long. */
