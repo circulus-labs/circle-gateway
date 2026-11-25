@@ -16,6 +16,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 - 设备：设置码配对、每台设备一个凭证（只存哈希）、设备列表和吊销
 - abort：让 agent-host 重启 dsh（dsh 没有取消方法），会话随后恢复
 - 提醒事项（日程）：列表存在网关，设备和 agent（经 agent 入口）读写同一份；带时间的提醒到点时记一条 `reminder_due` 事件，再像用户消息一样经发件箱交给 agent（`<circle-reminder>`），由 agent 提醒用户
+- 文献库：agent 的 `@circle/dsh-papers` 把工作区里的文献库（论文信息、PDF、笔记、译文）镜像过来，设备只读，有变化时推 `papers_changed`
 - connectors（现在只有 Gmail）：替用户走 OAuth 授权，保管 refresh token（加密存储）和 OAuth 应用的 client secret，给容器里的插件发短期 access token。多租户模式下这部分应该归 circle-server
 
 不负责：账号体系、计费、容器编排（circle-server）；agent 能力本身（dsh 和 circle-plugins）。
@@ -31,7 +32,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `gateway/src/translate.ts` | dsh ↔ 客户端协议的翻译，包括用户消息和附件变成 dsh 的 content blocks（dsh 升级时主要看这个文件） |
 | `gateway/src/connectors.ts` | connector 目录（含每个工具和它的默认权限）、OAuth 授权（PKCE）、refresh token 的加密存储和刷新、吊销、工具权限 |
 | `gateway/src/reminders.ts` | 用户的提醒事项（日程）：增删改查、到点时把提醒交给对话（记 `reminder_due`、经发件箱发给 agent） |
-| `gateway/src/store.ts` | SQLite（`node:sqlite`）：设备、设置码、事件、卡片、发件箱、connector 授权和用户改过的工具权限、提醒事项 |
+| `gateway/src/store.ts` | SQLite（`node:sqlite`）：设备、设置码、事件、卡片、发件箱、connector 授权和用户改过的工具权限、提醒事项、文献库镜像（含 PDF） |
 | `gateway/src/model-ref.ts` | `provider/model` 拆分，复制自 circle-agent `host/src/model-ref.ts`，两边要保持一致 |
 | `gateway/src/chat.ts` | `circle-chat`：开发用的终端客户端 |
 | `compose.yaml` | 自部署：网关 + agent 两个服务 |
@@ -56,6 +57,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | `GET /v1/settings`、`PATCH /v1/settings` | 模型设置：模型、推理强度、自定义端点、各家 key 的状态；改的时候带上 `revision`，过期了返回 409 |
 | `PUT /v1/settings/credentials/:name`、`DELETE …` | 设置或删除一个 key：原样转给 agent 的凭证库，网关不保存、不记日志，只返回状态 |
 | `GET /v1/models` | agent 能用的供应商和模型（含价格、上下文长度、可选的推理强度） |
+| `GET /v1/papers`、`GET /v1/papers/:id/pdf`、`GET /v1/papers/documents/:kind/:name` | 文献库（只读）：论文列表、PDF、笔记和译文；agent 入口上用 `PUT` / `DELETE /v1/agent/papers/…` 写入，给 `@circle/dsh-papers` 插件用 |
 | `GET /v1/oauth/callback` | 提供方授权后浏览器跳回的页面 |
 | `WS /v1/client` | `hello` → `ready` + 补发事件，之后实时推送 `event` / `agent` / `reminder` / `reminder_deleted` / `settings` |
 

@@ -265,6 +265,8 @@ export type ServerMessage =
   | { type: 'reminder_deleted'; id: string }
   /** The model settings changed (from any device, a config.json import, or a rollback). Not history. */
   | { type: 'settings'; settings: ModelSettings & { lastError?: string } }
+  /** The paper library (papers, notes or translations) changed. Not history: refetch GET /v1/papers. */
+  | { type: 'papers_changed' }
   | { type: 'error'; code: ErrorCode; message: string }
   | { type: 'pong' }
 
@@ -292,8 +294,9 @@ export interface InfoResponse {
 /**
  * - reminders: the user's reminders (GET /v1/reminders …), the 日程 panel
  * - settings: model settings (GET/PATCH /v1/settings, provider keys, GET /v1/models), the 模型 settings pane
+ * - papers: the paper library the agent keeps (GET /v1/papers …), the 文献 panel
  */
-export type Feature = 'reminders' | 'settings'
+export type Feature = 'reminders' | 'settings' | 'papers'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -643,6 +646,113 @@ export function parseReminderInput(value: unknown, mode: 'create' | 'update'): R
     input.completed = value.completed
   }
   return input
+}
+
+// ---------------------------------------------------------------------------
+// Papers: the agent's paper library (circle-plugins' @circle/dsh-papers). The agent keeps the
+// PDFs in its workspace and mirrors the library here through the agent entry, so devices can
+// browse papers, notes and translations while the agent is away. Devices only read; they add
+// papers by sending the agent a PDF (an attachment) or an arXiv id in the conversation.
+// ---------------------------------------------------------------------------
+
+/** One paper in the library. */
+export interface Paper {
+  /** `p1`, `p2`, …: the agent's id, also what the user and the agent call it. */
+  id: string
+  title: string
+  authors?: string[]
+  year?: number
+  /** Where it came from: "arXiv 1706.03762", a link, or a workspace path. */
+  source: string
+  pages: number
+  /** Bytes of the PDF on the gateway; 0 while it has not arrived yet. */
+  size: number
+  /**
+   * Hex SHA-256 of the PDF on the gateway, computed when it arrives; absent until then. The agent
+   * compares it with its own copy's (in the answer to PUT /v1/agent/papers/:id) and sends the
+   * PDF only when they differ. Clients can ignore it.
+   */
+  sha256?: string
+  addedAt: number
+  updatedAt: number
+}
+
+export type PaperDocumentKind = 'note' | 'translation'
+
+/** A reading note or a side-by-side translation (Markdown), without its text. */
+export interface PaperDocumentInfo {
+  kind: PaperDocumentKind
+  /** File name in the agent's library, e.g. `Attention-Is-All-You-Need.md`. */
+  name: string
+  title: string
+  size: number
+  updatedAt: number
+}
+
+/** GET /v1/papers/documents/:kind/:name (auth). */
+export interface PaperDocument extends PaperDocumentInfo {
+  content: string
+}
+
+/** GET /v1/papers (auth): the library, newest first. GET /v1/papers/:id/pdf answers the PDF's bytes. */
+export interface PapersResponse {
+  papers: Paper[]
+  documents: PaperDocumentInfo[]
+}
+
+/**
+ * The agent's writes. PUT /v1/agent/papers/:id (a PaperInput) adds or updates a paper; PUT
+ * /v1/agent/papers/:id/pdf (the bytes, application/pdf) stores its PDF; DELETE
+ * /v1/agent/papers/:id removes it. PUT /v1/agent/papers/documents/:kind/:name (a
+ * PaperDocumentInput) stores a note or translation; DELETE removes it.
+ */
+export interface PaperInput {
+  title: string
+  authors?: string[]
+  year?: number
+  source: string
+  pages: number
+  addedAt?: number
+}
+
+export interface PaperDocumentInput {
+  title: string
+  content: string
+}
+
+export const PAPER_ID = /^p\d{1,6}$/
+/** A document's file name: no directories or control characters, ends in .md. */
+export const PAPER_DOCUMENT_NAME = /^[^\\/\u0000-\u001f]{1,120}\.md$/
+export const PAPER_DOCUMENT_KINDS: readonly PaperDocumentKind[] = ['note', 'translation']
+export const PAPER_PDF_LIMIT = 50 * 1024 * 1024
+export const PAPER_DOCUMENT_LIMIT = 2 * 1024 * 1024
+
+export function parsePaperInput(value: unknown): PaperInput | { error: string } {
+  if (!isObject(value)) return { error: 'send a JSON object' }
+  if (typeof value.title !== 'string' || !value.title.trim() || value.title.length > 500) return { error: 'title must be a string of 1–500 characters' }
+  if (typeof value.source !== 'string' || !value.source.trim() || value.source.length > 2000) return { error: 'source must be a non-empty string' }
+  if (!Number.isSafeInteger(value.pages) || (value.pages as number) < 0) return { error: 'pages must be a whole number' }
+  const input: PaperInput = { title: value.title.trim(), source: value.source.trim(), pages: value.pages as number }
+  if (value.authors !== undefined) {
+    if (!Array.isArray(value.authors) || value.authors.some(a => typeof a !== 'string') || value.authors.length > 200) return { error: 'authors must be a list of names' }
+    input.authors = (value.authors as string[]).map(a => a.trim()).filter(Boolean)
+  }
+  if (value.year !== undefined && value.year !== null) {
+    if (!Number.isSafeInteger(value.year)) return { error: 'year must be a whole number' }
+    input.year = value.year as number
+  }
+  if (value.addedAt !== undefined) {
+    if (!Number.isSafeInteger(value.addedAt) || (value.addedAt as number) <= 0) return { error: 'addedAt must be epoch milliseconds' }
+    input.addedAt = value.addedAt as number
+  }
+  return input
+}
+
+export function parsePaperDocumentInput(value: unknown): PaperDocumentInput | { error: string } {
+  if (!isObject(value)) return { error: 'send a JSON object' }
+  if (typeof value.title !== 'string' || !value.title.trim() || value.title.length > 500) return { error: 'title must be a string of 1–500 characters' }
+  if (typeof value.content !== 'string') return { error: 'content must be a string' }
+  return { title: value.title.trim(), content: value.content }
 }
 
 /** A real calendar day written as YYYY-MM-DD. */
