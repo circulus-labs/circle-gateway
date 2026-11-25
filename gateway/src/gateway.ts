@@ -3,6 +3,7 @@
 //   client entry (public)     GET /v1/info · POST /v1/pair · GET/DELETE /v1/devices · GET /v1/history
 //                             GET /v1/connectors · POST /v1/connectors/:id/connect · DELETE /v1/connectors/:id
 //                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
+//                             GET /v1/plugins · PUT /v1/plugins/:id (on / off) · PUT /v1/plugins/:id/tools/:tool
 //                             POST /v1/attachments · GET /v1/attachments/:id
 //                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
 //                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
@@ -11,6 +12,7 @@
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
 //                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
+//                             GET /v1/agent/plugins
 //                             GET/POST /v1/agent/reminders · PATCH/DELETE /v1/agent/reminders/:id
 //                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
 //                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
@@ -43,6 +45,8 @@ import {
   type HistoryResponse,
   type ConnectResponse,
   type ToolPolicyRequest,
+  type PluginEnabledRequest,
+  type PluginsResponse,
   type ConnectorsResponse,
   type InfoResponse,
   type PairResponse,
@@ -54,6 +58,7 @@ import {
 import { AgentCloseCodes } from './agent-link.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
 import { Conversation, type ClientPeer } from './conversation.js'
+import { PluginError, Plugins } from './plugins.js'
 import { ReminderNotFound, Reminders } from './reminders.js'
 import { ModelSettingsStore, SettingsError } from './settings.js'
 import { hashSecret, Store } from './store.js'
@@ -89,6 +94,7 @@ const PAIR_FAILURE_WINDOW_MS = 10 * 60_000
 export class Gateway {
   readonly conversation: Conversation
   readonly connectors: Connectors
+  readonly plugins: Plugins
   readonly reminders: Reminders
   readonly settings: ModelSettingsStore
   private readonly store: Store
@@ -105,6 +111,7 @@ export class Gateway {
     this.log = options.log ?? (() => {})
     this.agentTokenHash = Buffer.from(hashSecret(options.agentToken), 'hex')
     this.connectors = options.connectors ?? new Connectors({ store: options.store, key: randomBytes(32), log: this.log })
+    this.plugins = new Plugins(options.store, this.log)
     this.settings = new ModelSettingsStore(options.store, options.model)
     this.conversation = new Conversation({
       store: options.store,
@@ -187,6 +194,7 @@ export class Gateway {
     if (!route.includes(' /v1/agent/')) return json(res, 404, { error: 'not found' })
     if (!this.isAgent(req)) return json(res, 401, { error: 'unauthorized' })
     if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
+    if (route === 'GET /v1/agent/plugins') return json(res, 200, { plugins: this.plugins.forAgent() })
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
     if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
@@ -258,6 +266,15 @@ export class Gateway {
     }
   }
 
+  private pluginCall(res: ServerResponse, run: () => unknown): void {
+    try {
+      json(res, 200, run())
+    } catch (error) {
+      if (!(error instanceof PluginError)) throw error
+      json(res, error.code === 'unknown' ? 404 : 400, { error: error.code, message: error.message })
+    }
+  }
+
   // ------------------------------------------------------------------ client entry
 
   private onClientUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -326,7 +343,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'settings', 'papers'],
+        features: ['reminders', 'settings', 'papers', 'plugins'],
       }
       return json(res, 200, info)
     }
@@ -376,6 +393,23 @@ export class Gateway {
         if (!(await this.connectors.disconnect(disconnect[1]!))) throw new ConnectorError('not_connected', `${disconnect[1]} is not connected`)
         return { ok: true }
       })
+    }
+    if (route === 'GET /v1/plugins') {
+      const body: PluginsResponse = { plugins: this.plugins.list() }
+      return json(res, 200, body)
+    }
+    const pluginTool = /^PUT \/v1\/plugins\/([\w-]+)\/tools\/([\w-]+)$/.exec(route)
+    const pluginSwitch = /^PUT \/v1\/plugins\/([\w-]+)$/.exec(route)
+    if (pluginTool || pluginSwitch) {
+      let body: Partial<ToolPolicyRequest & PluginEnabledRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<ToolPolicyRequest & PluginEnabledRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.pluginCall(res, () =>
+        pluginTool ? this.plugins.setPolicy(pluginTool[1]!, pluginTool[2]!, body?.policy) : this.plugins.setEnabled(pluginSwitch![1]!, body?.enabled),
+      )
     }
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
     if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
