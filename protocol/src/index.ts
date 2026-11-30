@@ -91,7 +91,25 @@ export interface ApprovalCard extends CardBase {
   args?: string
 }
 
-export type Card = QuestionCard | ApprovalCard
+/**
+ * The agent needs a site login the user has not saved (feature "secrets"). The user types it on
+ * their device and sends it with POST /v1/cards/:id/credential, which hands it to browserd: it
+ * never travels in the client protocol, the event log or to the model. Dismiss with
+ * `card_response` `cancel`. Answered cards close with a `provided` response (the handle only).
+ */
+export interface CredentialCard extends CardBase {
+  kind: 'credential'
+  /** The site the login is for, e.g. "https://login.microsoftonline.com". */
+  origin: string
+  /** What the agent calls it, e.g. "NTU 账号". */
+  name?: string
+  /** Why the agent needs it, in its words. */
+  reason?: string
+  /** The tool call waiting for it. */
+  toolCallId?: string
+}
+
+export type Card = QuestionCard | ApprovalCard | CredentialCard
 export type CardKind = Card['kind']
 
 export interface QuestionAnswer {
@@ -107,6 +125,8 @@ export type CardResponse =
   | { action: 'allow' } // approval cards: allow this one operation
   | { action: 'reject' } // approval cards
   | { action: 'cancel' } // any card: dismiss without answering
+  /** Credential cards, set by the server once the login reached browserd: the handle the agent got, never the values. */
+  | { action: 'provided'; secretId: string; saved: boolean }
 
 /**
  * - answered: someone answered it (on any device)
@@ -298,7 +318,7 @@ export interface InfoResponse {
  * - plugins: the agent's Circle plugins, their switches and tool permissions (GET /v1/plugins …),
  *   the 插件 settings pane
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -904,6 +924,8 @@ export function parseCardResponse(value: unknown): CardResponse | { error: strin
 /** Checks a response against the card it answers. Returns an error string, or undefined when valid. */
 export function checkCardResponse(card: Card, response: CardResponse): string | undefined {
   if (response.action === 'cancel') return undefined
+  if (card.kind === 'credential') return 'credential cards are answered with POST /v1/cards/:id/credential, or "cancel"'
+  if (response.action === 'provided') return '"provided" is set by the server'
   if (card.kind === 'approval') {
     return response.action === 'allow' || response.action === 'reject' ? undefined : 'approval cards take "allow", "reject" or "cancel"'
   }
@@ -921,3 +943,85 @@ export function checkCardResponse(card: Card, response: CardResponse): string | 
   if (given.size !== expected.size) return 'answer every question'
   return undefined
 }
+
+// ---------------------------------------------------------------------------
+// Site credentials and the agent's browser (feature "secrets" / "browser"; plan B home servers
+// only, where they travel end-to-end encrypted to the agent's browserd)
+// ---------------------------------------------------------------------------
+
+/** A credential's handle: lowercase letters, digits and dashes, e.g. "ntu-portal". */
+export const SECRET_ID = /^[a-z0-9][a-z0-9-]{0,47}$/
+
+/**
+ * When the agent may type a credential:
+ * - auto: on its bound sites, without asking
+ * - ask: each time it wants to (one approval covers the next few minutes on that site)
+ */
+export type SecretPolicy = 'auto' | 'ask'
+export const SECRET_POLICIES: readonly SecretPolicy[] = ['auto', 'ask']
+
+/** What a device sees of a stored credential: never the password or the TOTP seed. */
+export interface SecretInfo {
+  /** The handle the agent uses; chosen by the server from the name or site. */
+  id: string
+  name: string
+  /** Sites it may be typed into: "https://example.com" or "https://*.example.com". */
+  origins: string[]
+  username: string
+  hasPassword: boolean
+  hasTotp: boolean
+  /** "••••" plus the last two characters for passwords of 8 or more. */
+  hint: string
+  policy: SecretPolicy
+  createdAt: number
+  updatedAt: number
+  lastUsedAt?: number
+  /** The site it was last typed into. */
+  lastUsedOn?: string
+}
+
+/**
+ * POST /v1/secrets (a new one: origins and password required; the server picks the handle) and
+ * PUT /v1/secrets/:id (a change). An omitted or empty password / totpSeed keeps the stored one;
+ * totpSeed null removes it.
+ */
+export interface SecretInput {
+  name?: string
+  origins?: string[]
+  username?: string
+  password?: string
+  totpSeed?: string | null
+  policy?: SecretPolicy
+}
+
+/**
+ * POST /v1/cards/:id/credential: the login a credential card asked for. With `save` false it is
+ * kept in memory for this task only (an hour at most) and not listed in the settings.
+ */
+export interface CredentialAnswer {
+  /** Defaults to the card's site. */
+  origins?: string[]
+  name?: string
+  username: string
+  password: string
+  totpSeed?: string
+  save: boolean
+  policy?: SecretPolicy
+}
+
+export interface CredentialAnswerResponse {
+  secretId: string
+  saved: boolean
+}
+
+export interface SecretsResponse {
+  secrets: SecretInfo[]
+}
+
+/** WS /v1/browser, server to device: the agent's browser as it changes. */
+export type BrowserViewMessage =
+  /** A JPEG of the page the agent works in, base64. */
+  | { event: 'frame'; mime: string; data: string; url: string }
+  /** No browser running right now. */
+  | { event: 'idle' }
+

@@ -12,6 +12,7 @@ import {
   type Attachment,
   type Card,
   type CardResponse,
+  type CredentialCard,
   type ClientMessage,
   type ConversationEvent,
   type ErrorCode,
@@ -37,6 +38,19 @@ export interface ConversationOptions {
   sessionId: string
   keepaliveMs: number
   log: (line: string) => void
+}
+
+/** How a credential card ended, for the tool waiting on it. Never the login itself. */
+export type CredentialOutcome =
+  | { status: 'provided'; secretId: string; saved: boolean }
+  | { status: 'cancelled' } // the user dismissed it
+  | { status: 'aborted' } // the agent stopped waiting, or the runtime restarted
+
+export interface CredentialRequest {
+  origin: string
+  name?: string
+  reason?: string
+  toolCallId?: string
 }
 
 /** A connected client device, as the conversation sees it. */
@@ -86,6 +100,11 @@ export class Conversation {
   /** The delivery in progress; callers share it instead of sending the same keys twice. */
   private delivering: Promise<void> | undefined
 
+  // Credential cards (see requestCredential): the tool call waiting on each, and the ones a device
+  // is answering right now.
+  private readonly credentialWaiters = new Map<string, (outcome: CredentialOutcome) => void>()
+  private readonly answeringCredential = new Set<string>()
+
   constructor(private readonly options: ConversationOptions) {
     this.store = options.store
     this.log = options.log
@@ -98,6 +117,8 @@ export class Conversation {
       },
       { keepaliveMs: options.keepaliveMs, log: options.log },
     )
+    // Credential cards from before a restart: nothing polls for them any more.
+    for (const stored of this.store.openCards()) if (stored.card.kind === 'credential') this.closeCard(stored.card.id, 'aborted')
   }
 
   status(): AgentStatus {
@@ -131,7 +152,10 @@ export class Conversation {
     if (this.activity === 'running') this.record({ kind: 'turn_end', outcome: 'aborted' })
     this.activity = 'idle'
     this.pendingTools.clear()
-    for (const card of this.store.openCards()) this.closeCard(card.card.id, 'aborted')
+    for (const card of this.store.openCards()) {
+      this.closeCard(card.card.id, 'aborted')
+      if (card.card.kind === 'credential') this.settleCredential(card.card.id, { status: 'aborted' })
+    }
     this.store.clearAllUndelivered()
   }
 
@@ -259,7 +283,7 @@ export class Conversation {
       return
     }
     if (this.store.openCards().some(c => c.rpcId === rpcId)) return // asked again after a reconnect; already shown
-    const cardId = `card_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+    const cardId = newCardId()
     const now = Date.now()
     const card: Card = method === 'user-question/ask' ? questionCard(cardId, params, now) : approvalCard(cardId, params, now, this.pendingTools)
     this.store.putCard({ card, rpcId, ...(method === 'user-question/ask' && params?.requestId ? { requestId: String(params.requestId) } : {}), status: 'open' })
@@ -349,9 +373,64 @@ export class Conversation {
     if (!stored || stored.status !== 'open') return this.sendError(peer, 'unknown_card', `card ${cardId} is not waiting for an answer`)
     const problem = checkCardResponse(stored.card, response)
     if (problem) return this.sendError(peer, 'bad_response', problem)
+    if (stored.card.kind === 'credential') {
+      // Dismissed: the only answer a credential card takes here.
+      this.closeCard(cardId, 'answered', response, peer.deviceId)
+      return this.settleCredential(cardId, { status: 'cancelled' })
+    }
     const result = dshResult(stored.card.kind, response)
     const delivered = this.agent.respond(JSON.parse(stored.rpcId) as JsonRpcId, result)
     this.closeCard(cardId, 'answered', response, peer.deviceId, delivered ? undefined : result)
+  }
+
+  // ------------------------------------------------------------------ credential cards
+  //
+  // A tool in the agent needs a login the user has not saved. It opens a card here and waits; the
+  // user types the login on a device, which sends it to the gateway's POST /v1/cards/:id/credential
+  // and on to browserd (gateway.ts). Only the handle comes back here, and goes to the waiting tool.
+
+  /**
+   * Opens a credential card. `outcome` settles when the user answers or dismisses it, the agent
+   * stops waiting (`signal`), or the runtime restarts.
+   */
+  requestCredential(request: CredentialRequest, signal: AbortSignal): { cardId: string; outcome: Promise<CredentialOutcome> } {
+    const card: CredentialCard = { id: newCardId(), kind: 'credential', createdAt: Date.now(), ...request }
+    this.store.putCard({ card, rpcId: JSON.stringify(`credential:${card.id}`), status: 'open' })
+    this.record({ kind: 'card', card })
+    const outcome = new Promise<CredentialOutcome>(resolve => this.credentialWaiters.set(card.id, resolve))
+    const withdraw = () => {
+      if (!this.credentialWaiters.has(card.id) || this.store.getCard(card.id)?.status !== 'open') return
+      this.closeCard(card.id, 'canceled')
+      this.settleCredential(card.id, { status: 'aborted' })
+    }
+    if (signal.aborted) withdraw()
+    else signal.addEventListener('abort', withdraw, { once: true })
+    void outcome.then(() => signal.removeEventListener('abort', withdraw))
+    return { cardId: card.id, outcome }
+  }
+
+  /** A device starts answering: the open credential card, unless another device is already at it. */
+  beginCredentialAnswer(cardId: string): CredentialCard | undefined {
+    const stored = this.store.getCard(cardId)
+    if (!stored || stored.card.kind !== 'credential' || stored.status !== 'open' || this.answeringCredential.has(cardId)) return undefined
+    this.answeringCredential.add(cardId)
+    return stored.card
+  }
+
+  /** The login reached browserd (`result`), or did not (undefined: the card stays open). */
+  endCredentialAnswer(cardId: string, result?: { secretId: string; saved: boolean }, deviceId?: string): void {
+    this.answeringCredential.delete(cardId)
+    if (!result) return
+    const stored = this.store.getCard(cardId)
+    if (stored?.status !== 'open') return // the agent stopped waiting meanwhile
+    this.closeCard(cardId, 'answered', { action: 'provided', ...result }, deviceId)
+    this.settleCredential(cardId, { status: 'provided', ...result })
+  }
+
+  private settleCredential(cardId: string, outcome: CredentialOutcome): void {
+    const waiter = this.credentialWaiters.get(cardId)
+    this.credentialWaiters.delete(cardId)
+    waiter?.(outcome)
   }
 
   private async onAbort(peer: ClientPeer): Promise<void> {
@@ -625,3 +704,5 @@ export class Conversation {
     peer.send({ type: 'error', code, message })
   }
 }
+
+const newCardId = () => `card_${randomUUID().replaceAll('-', '').slice(0, 16)}`

@@ -17,9 +17,20 @@
 //   GATEWAY_GOOGLE_OAUTH_CLIENT_FILE       OAuth client JSON from Google Cloud Console (enables Gmail)
 //   GATEWAY_SECRET_KEY_FILE (<data>/secret.key)  key sealing connector grants; generated when missing
 //   GATEWAY_PUBLIC_URL                     base URL browsers reach the client entry at (OAuth redirects)
+//
+// Home mode (plan B, circle-docs/e2e-relay.md): with CIRCLE_RELAY_URL set, this gateway runs inside
+// the agent container as the agent's home server, bound to loopback, and devices reach it only
+// through the relay, end-to-end encrypted:
+//   CIRCLE_RELAY_URL                       the relay's agent entry, e.g. ws://relay:8090/v2/agent
+//   CIRCLE_RELAY_TOKEN / CIRCLE_RELAY_TOKEN_FILE   this agent's credential at the relay
+//   CIRCLE_RELAY_PUBLIC_URL                the relay as devices reach it (default: from CIRCLE_RELAY_URL)
+//   CIRCLE_E2E_DIR (<data>/e2e)            the agent's identity key and paired devices
+//   CIRCLE_PAIRING=always                  print a pairing code on every start, not only before the first device
+//   CIRCLE_BROWSER_ADMIN_SOCKET            browserd's admin socket: site credentials (/v1/secrets) and the live browser view (WS /v1/browser)
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { Connectors, loadOAuthClient, loadSecretKey, type OAuthClient } from './connectors.js'
+import { Endpoint } from './endpoint.js'
 import { Gateway } from './gateway.js'
 import { DEFAULT_MODEL_REF, parseModelRef } from './model-ref.js'
 import { newSecret, Store } from './store.js'
@@ -80,14 +91,46 @@ const gateway = new Gateway({
   version,
   connectors,
   ...(env.GATEWAY_PUBLIC_URL ? { publicUrl: env.GATEWAY_PUBLIC_URL } : {}),
+  ...(env.CIRCLE_BROWSER_ADMIN_SOCKET ? { browserAdminSocket: env.CIRCLE_BROWSER_ADMIN_SOCKET } : {}),
   log,
 })
 
 const urls = await gateway.start()
-log(`circle-gateway ${version}, single-user mode, server ${store.serverId()}, model ${model}`)
+const relayUrl = env.CIRCLE_RELAY_URL?.trim() || undefined
+log(`circle-gateway ${version}, ${relayUrl ? 'home mode (devices through the relay, end-to-end encrypted)' : 'single-user mode'}, server ${store.serverId()}, model ${model}`)
 log(`client entry ${urls.client} (WS /v1/client), agent entry ${urls.agent} (WS /v1/agent)`)
 log(google ? `Google connectors on (OAuth client type "${google.type}")` : 'Google connectors off: no GATEWAY_GOOGLE_OAUTH_CLIENT_FILE')
-if (store.deviceCount() === 0) {
+let endpoint: Endpoint | undefined
+if (relayUrl) {
+  if (!/^wss?:\/\//.test(relayUrl)) {
+    console.error('[gateway] CIRCLE_RELAY_URL must start with ws:// or wss://')
+    process.exit(1)
+  }
+  if (!['127.0.0.1', 'localhost', '::1'].includes(env.GATEWAY_CLIENT_HOST ?? '127.0.0.1')) {
+    log('warning: home mode with a client entry that is not loopback; devices should only come in through the relay')
+  }
+  const relayToken = env.CIRCLE_RELAY_TOKEN || (env.CIRCLE_RELAY_TOKEN_FILE ? await waitForFile(env.CIRCLE_RELAY_TOKEN_FILE) : '')
+  if (!relayToken) {
+    console.error('[gateway] home mode needs CIRCLE_RELAY_TOKEN or CIRCLE_RELAY_TOKEN_FILE')
+    process.exit(1)
+  }
+  const publicUrl = env.CIRCLE_RELAY_PUBLIC_URL?.trim() || new URL(relayUrl.replace(/^ws/, 'http')).origin
+  endpoint = new Endpoint({
+    relayUrl,
+    relayToken,
+    publicUrl,
+    dir: env.CIRCLE_E2E_DIR ?? join(dataDir, 'e2e'),
+    home: {
+      url: urls.client,
+      createSetupCode: () => store.createSetupCode(60_000),
+      deviceActive: token => store.authenticateDevice(token) !== undefined,
+    },
+    alwaysAnnouncePairing: env.CIRCLE_PAIRING === 'always',
+    log: line => console.log(`[e2e] ${line}`),
+  })
+  endpoint.start()
+  log(`relay ${relayUrl}; devices pair with ${publicUrl} (${endpoint.deviceCount} paired)`)
+} else if (store.deviceCount() === 0) {
   // First run (or every device revoked): print a fresh code so the first device can pair.
   const code = store.createSetupCode(setupCodeTtlMs)
   log(`no device paired yet. Setup code (one-time, valid ${setupCodeTtlMs / 3600_000} h): ${code}`)
@@ -100,12 +143,26 @@ const stop = async (signal: string) => {
   if (stopping) return
   stopping = true
   log(`${signal}: stopping`)
+  await endpoint?.stop()
   await gateway.stop()
   store.close()
   process.exit(0)
 }
 process.on('SIGTERM', () => void stop('SIGTERM'))
 process.on('SIGINT', () => void stop('SIGINT'))
+
+/** A credential file another container writes on its first start: wait for it (up to 2 minutes). */
+async function waitForFile(file: string): Promise<string> {
+  for (let i = 0; i < 240; i++) {
+    if (existsSync(file)) {
+      const text = readFileSync(file, 'utf8').trim()
+      if (text) return text
+    }
+    if (i === 0) log(`waiting for ${file}`)
+    await new Promise(resolve => setTimeout(resolve, 500))
+  }
+  return ''
+}
 
 /** The agent credential: from the environment, or a file (created with a new secret when missing). */
 function agentToken(): string {

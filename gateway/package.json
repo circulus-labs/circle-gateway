@@ -9,13 +9,15 @@
   "types": "./dist/gateway.d.ts",
   "bin": {
     "circle-gateway": "./dist/bin.js",
-    "circle-chat": "./dist/chat.js"
+    "circle-chat": "./dist/chat.js",
+    "circle-relay": "./dist/relay-bin.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "tsc -p tsconfig.json && node --test --test-timeout=30000 --test-force-exit \"test/*.test.js\""
   },
   "dependencies": {
+    "@circle/e2e": "workspace:*",
     "@circle/protocol": "workspace:*",
     "ws": "^8.18.0"
   },
