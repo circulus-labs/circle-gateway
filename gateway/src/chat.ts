@@ -3,6 +3,9 @@
 // and end-to-end checks. Not a product client (that is circle-client).
 //
 //   circle-chat pair <setup-code> [--name "my laptop"]   pair this machine with the gateway
+//   circle-chat pair 'circle://pair?…' [--name …]        pair end-to-end encrypted, through a relay (plan B)
+//   circle-chat pairing-code                             (end-to-end) a one-time code for another device
+//   circle-chat info                                     (end-to-end) agent and device fingerprints
 //   circle-chat                                          interactive chat
 //   circle-chat --say "text" [--auto]                    send one message, wait for the turn to end, exit
 //   circle-chat --abort                                  stop what the agent is doing
@@ -12,8 +15,10 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import { createInterface } from 'node:readline'
 import WebSocket from 'ws'
+import { E2EClient, type DeviceState, type TunnelSocket } from '@circle/e2e'
 import type { Card, ClientMessage, ConversationEvent, PairResponse, ServerMessage } from '@circle/protocol'
 
 const args = process.argv.slice(2)
@@ -28,14 +33,87 @@ interface ChatConfig {
   deviceId: string
   token: string
   serverId: string
+  /** Paired end-to-end through a relay: everything goes over the encrypted channel. */
+  e2e?: DeviceState
+}
+
+/** What chat() needs from a connection: the ws package's API, or a tunnelled socket wrapped to look like it. */
+interface ChatSocket {
+  on(event: string, listener: (...args: any[]) => void): unknown
+  send(text: string): void
+  close(): void
 }
 
 if (args[0] === 'pair') await pairCommand()
+else if (args[0] === 'pairing-code') await e2eCommand('pairing-code')
+else if (args[0] === 'info') await e2eCommand('info')
 else await chat()
+
+function loadConfig(): ChatConfig {
+  try {
+    return JSON.parse(readFileSync(configPath, 'utf8'))
+  } catch {
+    fail(`not paired yet: run "circle-chat pair <setup-code or circle://pair code>" (config ${configPath})`)
+  }
+}
+
+function saveConfig(config: ChatConfig): void {
+  mkdirSync(dirname(configPath), { recursive: true })
+  writeFileSync(configPath, JSON.stringify(config, null, 2), { mode: 0o600 })
+}
+
+async function connectE2E(state: DeviceState): Promise<E2EClient> {
+  try {
+    return await E2EClient.connect(state)
+  } catch (error) {
+    fail(`could not reach the agent through ${state.gateway}: ${(error as Error).message}`)
+  }
+}
+
+async function e2eCommand(command: 'pairing-code' | 'info'): Promise<void> {
+  const config = loadConfig()
+  if (!config.e2e) fail('this device is paired without end-to-end encryption; pair with a circle://pair code first')
+  const client = await connectE2E(config.e2e)
+  if (command === 'pairing-code') {
+    const res = await client.request('POST', '/e2e/pairing')
+    const { code, expiresAt } = res.json<{ code: string; expiresAt: number }>()
+    console.log(`one-time pairing code (valid until ${new Date(expiresAt).toLocaleTimeString()}):\n${code}`)
+  } else {
+    const info = (await client.request('GET', '/e2e/info')).json<Record<string, string>>()
+    console.log(`relay   ${config.e2e.gateway}\nagent   ${info.agentId}  fingerprint ${info.agentFingerprint}\ndevice  ${info.deviceId}  fingerprint ${info.deviceFingerprint}`)
+  }
+  client.close()
+  process.exit(0)
+}
+
+async function pairE2E(code: string): Promise<void> {
+  let paired
+  try {
+    paired = await E2EClient.pair(code, { name: option('--name') ?? `circle-chat on ${hostname()}`, platform: 'cli' })
+  } catch (error) {
+    fail(`pairing failed: ${(error as Error).message}`)
+  }
+  const info = (await paired.client.request('GET', '/v1/info')).json<{ serverId: string }>()
+  saveConfig({ baseUrl: paired.state.gateway, deviceId: paired.state.deviceId, token: '', serverId: info.serverId, e2e: paired.state })
+  console.log(`paired end-to-end as ${paired.state.deviceId} through ${paired.state.gateway}`)
+  console.log(`agent fingerprint ${paired.client.agentFingerprint}  (compare with the agent's log)`)
+  console.log(`saved to ${configPath}`)
+  paired.client.close()
+  process.exit(0)
+}
+
+function wrapTunnelSocket(socket: TunnelSocket): ChatSocket {
+  const events = new EventEmitter()
+  socket.onopen = () => events.emit('open')
+  socket.onmessage = ({ data }) => events.emit('message', data)
+  socket.onclose = ({ code }) => events.emit('close', code === 1006 ? 1006 : code)
+  return { on: (event, listener) => events.on(event, listener), send: text => socket.send(text), close: () => socket.close() }
+}
 
 async function pairCommand(): Promise<void> {
   const setupCode = args[1]
-  if (!setupCode) fail('usage: circle-chat pair <setup-code> [--name "device name"]')
+  if (!setupCode) fail('usage: circle-chat pair <setup-code | circle://pair code> [--name "device name"]')
+  if (setupCode.startsWith('circle://')) return pairE2E(setupCode)
   const baseUrl = (process.env.CIRCLE_GATEWAY ?? 'http://127.0.0.1:8080').replace(/\/$/, '')
   const info = await fetch(`${baseUrl}/v1/info`).then(r => r.json() as Promise<any>).catch(() => undefined)
   if (info?.service !== 'circle-gateway') fail(`no Circle gateway at ${baseUrl}`)
@@ -47,24 +125,21 @@ async function pairCommand(): Promise<void> {
   if (res.status !== 200) fail(`pairing failed: ${((await res.json()) as any).error ?? res.status}`)
   const paired = (await res.json()) as PairResponse
   const config: ChatConfig = { baseUrl, deviceId: paired.deviceId, token: paired.token, serverId: info.serverId }
-  mkdirSync(dirname(configPath), { recursive: true })
-  writeFileSync(configPath, JSON.stringify(config, null, 2), { mode: 0o600 })
+  saveConfig(config)
   console.log(`paired as ${paired.deviceId} with ${baseUrl} (server ${info.serverId}); saved to ${configPath}`)
 }
 
 async function chat(): Promise<void> {
-  let config: ChatConfig
-  try {
-    config = JSON.parse(readFileSync(configPath, 'utf8'))
-  } catch {
-    fail(`not paired yet: run "circle-chat pair <setup-code>" (config ${configPath})`)
-  }
+  const config = loadConfig()
   const say = option('--say')
   const auto = args.includes('--auto')
   const abort = args.includes('--abort')
   const oneShot = say !== undefined || abort
 
-  const ws = new WebSocket(config.baseUrl.replace(/^http/, 'ws') + '/v1/client', { headers: { authorization: `Bearer ${config.token}` } })
+  const ws: ChatSocket = config.e2e
+    ? wrapTunnelSocket((await connectE2E(config.e2e)).socket('/v1/client'))
+    : (new WebSocket(config.baseUrl.replace(/^http/, 'ws') + '/v1/client', { headers: { authorization: `Bearer ${config.token}` } }) as unknown as ChatSocket)
+  if (config.e2e) console.log(`end-to-end encrypted through ${config.e2e.gateway}`)
   const send = (message: ClientMessage) => ws.send(JSON.stringify(message))
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   const cards: Card[] = []
@@ -74,6 +149,10 @@ async function chat(): Promise<void> {
   let sentId: string | undefined
 
   const showCard = (card: Card) => {
+    if (card.kind === 'credential') {
+      console.log(`\n┌─ login needed for ${card.origin}${card.name ? ` (${card.name})` : ''}${card.reason ? ` — ${card.reason}` : ''}\n└─ enter it in the Circle app (logins are not typed here); /cancel to dismiss`)
+      return
+    }
     if (card.kind === 'approval') {
       console.log(`\n┌─ approval: ${card.toolName}${card.reason ? ` — ${card.reason}` : ''}${card.args ? `\n│  ${card.args}` : ''}\n└─ allow once? y / n`)
     } else {
@@ -89,7 +168,12 @@ async function chat(): Promise<void> {
   const answer = (line: string) => {
     const card = cards.shift()
     if (!card) return
+    if (card.kind === 'credential' && line !== '/cancel') {
+      cards.unshift(card)
+      return console.log('  (answer this one in the Circle app, or /cancel)')
+    }
     if (line === '/cancel') send({ type: 'card_response', cardId: card.id, response: { action: 'cancel' } })
+    else if (card.kind === 'credential') return
     else if (card.kind === 'approval') send({ type: 'card_response', cardId: card.id, response: { action: /^y/i.test(line) ? 'allow' : 'reject' } })
     else {
       const answers = card.questions.map(q => {
@@ -105,7 +189,10 @@ async function chat(): Promise<void> {
     const dim = (text: string) => (replay ? `\x1b[2m${text}\x1b[0m` : text)
     switch (event.kind) {
       case 'user_message':
-        if (replay || event.deviceId !== config.deviceId) console.log(dim(`you${event.deviceId === config.deviceId ? '' : ` (${event.deviceId})`}: ${event.text}`))
+        if (replay || event.deviceId !== config.deviceId) {
+          const files = event.attachments?.length ? ` [${event.attachments.map(a => a.name).join(', ')}]` : ''
+          console.log(dim(`you${event.deviceId === config.deviceId ? '' : ` (${event.deviceId})`}: ${event.text}${files}`))
+        }
         break
       case 'assistant_message':
         console.log(dim(`circle: ${event.text}`))
@@ -139,6 +226,9 @@ async function chat(): Promise<void> {
         }
         break
       }
+      case 'reminder_due':
+        console.log(dim(`  ⏰ ${event.reminder.title}`))
+        break
       case 'notice':
         console.log(dim(`  [${event.level}] ${event.text}`))
         break
@@ -179,6 +269,8 @@ async function chat(): Promise<void> {
         console.log(`! ${message.code}: ${message.message}`)
         if (oneShot) process.exit(1)
         break
+      case 'reminder':
+      case 'reminder_deleted':
       case 'pong':
         break
     }

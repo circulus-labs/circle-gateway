@@ -1,36 +1,56 @@
 // One user's conversation: the agent connection, the devices watching it, and the glue.
 //
-// Agent side: when the agent connects (or its runtime restarts) the gateway initializes the
-// runtime and resumes the user's single session; dsh notifications become conversation
-// events; dsh requests become cards. Client side: every device sees the same event log;
+// Agent side: when the agent connects (or its runtime restarts) the gateway brings the
+// container's model settings up to date (settings.ts), initializes the runtime with the user's
+// model and resumes the user's single session; dsh notifications become conversation
+// events; dsh requests become cards. A changed model restarts the runtime once it is idle. Client side: every device sees the same event log;
 // user messages go through a persistent outbox so nothing is lost while the agent is away.
 import { randomUUID } from 'node:crypto'
 import {
   checkCardResponse,
   type AgentStatus,
+  type Attachment,
   type Card,
   type CardResponse,
+  type CredentialCard,
   type ClientMessage,
   type ConversationEvent,
   type ErrorCode,
+  type CredentialStatus,
+  type ModelSettings,
+  type Reminder,
   type ServerMessage,
   PROTOCOL_VERSION,
 } from '@circle/protocol'
 import { AgentHostErrors, AgentLink, RpcError, type JsonRpcId } from './agent-link.js'
 import { parseModelRef } from './model-ref.js'
-import type { NewEvent, Store } from './store.js'
-import { approvalCard, dshResult, questionCard, translateSessionEvent, type PendingTool } from './translate.js'
+import { SettingsError, type AgentCatalog, type ModelSettingsStore } from './settings.js'
+import type { NewEvent, OutboxItem, Store } from './store.js'
+import { approvalCard, dshResult, promptBlocks, questionCard, reminderPrompt, translateSessionEvent, type PendingTool, type PromptAttachment } from './translate.js'
 
 export interface ConversationOptions {
   store: Store
-  /** `provider/model`. */
-  model: string
+  /** The model the agent runs, its reasoning effort and the user's custom endpoints. */
+  settings: ModelSettingsStore
   /** Working directory inside the agent container. */
   cwd: string
   /** The user's single dsh session. */
   sessionId: string
   keepaliveMs: number
   log: (line: string) => void
+}
+
+/** How a credential card ended, for the tool waiting on it. Never the login itself. */
+export type CredentialOutcome =
+  | { status: 'provided'; secretId: string; saved: boolean }
+  | { status: 'cancelled' } // the user dismissed it
+  | { status: 'aborted' } // the agent stopped waiting, or the runtime restarted
+
+export interface CredentialRequest {
+  origin: string
+  name?: string
+  reason?: string
+  toolCallId?: string
 }
 
 /** A connected client device, as the conversation sees it. */
@@ -42,6 +62,9 @@ export interface ClientPeer {
 
 const RECENT_ON_CONNECT = 200
 const MAX_REPLAY = 1000
+/** Saving a large file in the container can take a while over a slow link. */
+const ATTACHMENT_SAVE_TIMEOUT_MS = 120_000
+const SETTINGS_CALL_TIMEOUT_MS = 15_000
 
 type Phase = 'starting' | 'ready' | 'restarting' | 'unavailable'
 
@@ -62,6 +85,26 @@ export class Conversation {
   private flushing: Promise<void> | undefined
   private flushAgain = false
 
+  /** The connected agent-host takes circle/settings.* (false for images that predate them). */
+  private agentSupported = false
+  /** The connected agent's model catalog. */
+  private catalog: AgentCatalog | undefined
+  /** The model and effort the runtime last initialized with, to roll back to if a new one fails. */
+  private lastGood: { model: string; reasoning?: ModelSettings['reasoning'] } | undefined
+  /** Set once we restarted a runtime that another model had initialized; cleared when one initializes. */
+  private autoRestarted = false
+  /** Settings changed during a turn; applied when the agent goes idle. */
+  private pendingApply: { modelChanged: boolean; providersChanged: boolean } | undefined
+  /** Provider keys from config.json waiting for the agent; `onDelivered` runs once all are in. */
+  private pendingCredentials: { values: Record<string, string>; onDelivered: Array<() => void> } | undefined
+  /** The delivery in progress; callers share it instead of sending the same keys twice. */
+  private delivering: Promise<void> | undefined
+
+  // Credential cards (see requestCredential): the tool call waiting on each, and the ones a device
+  // is answering right now.
+  private readonly credentialWaiters = new Map<string, (outcome: CredentialOutcome) => void>()
+  private readonly answeringCredential = new Set<string>()
+
   constructor(private readonly options: ConversationOptions) {
     this.store = options.store
     this.log = options.log
@@ -74,10 +117,12 @@ export class Conversation {
       },
       { keepaliveMs: options.keepaliveMs, log: options.log },
     )
+    // Credential cards from before a restart: nothing polls for them any more.
+    for (const stored of this.store.openCards()) if (stored.card.kind === 'credential') this.closeCard(stored.card.id, 'aborted')
   }
 
   status(): AgentStatus {
-    const model = this.options.model
+    const model = this.options.settings.get().model
     if (!this.agent.connected) return { state: 'offline', model }
     const base = { model, ...(this.detail ? { detail: this.detail } : {}) }
     if (this.phase === 'ready') return { state: this.activity, ...base }
@@ -93,6 +138,8 @@ export class Conversation {
 
   private onAgentDisconnected(): void {
     this.log('agent disconnected')
+    this.agentSupported = false
+    this.catalog = undefined
     this.readyGeneration += 1
     this.phase = 'starting'
     this.detail = undefined
@@ -105,37 +152,62 @@ export class Conversation {
     if (this.activity === 'running') this.record({ kind: 'turn_end', outcome: 'aborted' })
     this.activity = 'idle'
     this.pendingTools.clear()
-    for (const card of this.store.openCards()) this.closeCard(card.card.id, 'aborted')
+    for (const card of this.store.openCards()) {
+      this.closeCard(card.card.id, 'aborted')
+      if (card.card.kind === 'credential') this.settleCredential(card.card.id, { status: 'aborted' })
+    }
     this.store.clearAllUndelivered()
   }
 
-  /** Initializes the runtime (agent-host caches it) and resumes the user's session. Idempotent. */
+  /**
+   * Brings the container's settings up to date, initializes the runtime (agent-host caches it)
+   * with the user's model and resumes the user's session. Idempotent.
+   */
   private async ensureReady(): Promise<void> {
     const generation = ++this.readyGeneration
     const stale = () => generation !== this.readyGeneration
     this.setPhase('starting')
-    const route = parseModelRef(this.options.model)
+    const synced = await this.syncAgentSettings()
+    if (stale()) return
+    if (synced === 'restarting') return this.setPhase('restarting') // runtime.started brings us back here
+    const settings = this.options.settings.get()
+    const route = parseModelRef(settings.model)
     try {
       await this.agent.request('initialize', {
         cwd: this.options.cwd,
         provider: route.provider,
         model: route.model,
+        ...(settings.reasoning ? { reasoningEffort: settings.reasoning } : {}),
         approvalRequests: true,
         capabilities: { userQuestions: true },
       })
     } catch (error) {
       if (stale()) return
       const e = error as RpcError
-      if (e.code === AgentHostErrors.alreadyInitialized) {
-        this.setPhase('unavailable', `the agent runtime runs a different model than ${this.options.model}; restart the agent container`)
-      } else if (e.code === AgentHostErrors.runtimeUnavailable) {
-        this.setPhase('restarting') // runtime.started will bring us back here
-      } else {
-        this.setPhase('unavailable', `initialize failed: ${e.message}`)
-      }
       this.log(`initialize failed: ${e.message}`)
-      return
+      if (e.code === AgentHostErrors.alreadyInitialized) {
+        // The runtime still runs the previous model (the gateway restarted, or the model changed
+        // while it was away). The gateway owns the model, so restart the runtime, once.
+        if (this.autoRestarted) return this.setPhase('unavailable', `the agent runtime runs a different model than ${settings.model}; restart the agent container`)
+        this.autoRestarted = true
+        this.log(`the runtime runs another model; restarting it for ${settings.model}`)
+        this.agent.request('circle/runtime.restart', undefined, 30_000).catch(() => {})
+        return this.setPhase('restarting')
+      }
+      if (e.code === AgentHostErrors.runtimeUnavailable) return this.setPhase('restarting') // runtime.started will bring us back here
+      const good = this.lastGood
+      if (good && (good.model !== settings.model || good.reasoning !== settings.reasoning)) {
+        // A new model the agent refused: back to the one that worked, so the user keeps an agent.
+        this.log(`rolling back to ${good.model}`)
+        const restored = this.options.settings.rollback(good, e.message)
+        this.broadcast({ type: 'settings', settings: { ...restored, lastError: this.options.settings.lastError() } })
+        this.record({ kind: 'notice', level: 'warning', code: 'model_rejected', data: { model: settings.model, reason: e.message }, text: `The agent could not use ${settings.model} (${e.message}); it is back on ${good.model}.` })
+        return void this.ensureReady()
+      }
+      return this.setPhase('unavailable', `initialize failed: ${e.message}`)
     }
+    this.lastGood = { model: settings.model, ...(settings.reasoning ? { reasoning: settings.reasoning } : {}) }
+    this.autoRestarted = false
     if (stale()) return
     try {
       await this.agent.request('session/resume', { sessionId: this.options.sessionId })
@@ -162,6 +234,7 @@ export class Conversation {
         if (params?.sessionId !== this.options.sessionId) return
         this.activity = params.status === 'running' ? 'running' : 'idle'
         if (this.phase === 'ready') this.broadcastStatus()
+        if (this.activity === 'idle' && this.pendingApply) void this.applySettings(this.pendingApply)
         return
       case 'user-question.cancelled': {
         const card = this.store.openCards().find(c => c.requestId === params?.requestId)
@@ -210,7 +283,7 @@ export class Conversation {
       return
     }
     if (this.store.openCards().some(c => c.rpcId === rpcId)) return // asked again after a reconnect; already shown
-    const cardId = `card_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+    const cardId = newCardId()
     const now = Date.now()
     const card: Card = method === 'user-question/ask' ? questionCard(cardId, params, now) : approvalCard(cardId, params, now, this.pendingTools)
     this.store.putCard({ card, rpcId, ...(method === 'user-question/ask' && params?.requestId ? { requestId: String(params.requestId) } : {}), status: 'open' })
@@ -239,7 +312,7 @@ export class Conversation {
     if (!this.synced.has(peer)) return this.sendError(peer, 'hello_required', 'send "hello" first')
     switch (message.type) {
       case 'user_message':
-        return this.onUserMessage(peer, message.id, message.text)
+        return this.onUserMessage(peer, message.id, message.text, message.attachments ?? [])
       case 'card_response':
         return this.onCardResponse(peer, message.cardId, message.response)
       case 'abort':
@@ -275,15 +348,21 @@ export class Conversation {
     this.synced.add(peer)
   }
 
-  private onUserMessage(peer: ClientPeer, clientId: string, text: string): void {
+  private onUserMessage(peer: ClientPeer, clientId: string, text: string, attachmentIds: string[]): void {
     const existing = this.store.hasUserMessage(clientId)
     if (existing !== undefined) {
       // A retry of something we already have (e.g. sent again after a reconnect).
       peer.send({ type: 'user_message_accepted', id: clientId, seq: existing, queued: this.store.outbox().some(o => o.clientId === clientId) })
       return
     }
-    const event = this.record({ kind: 'user_message', clientId, text, deviceId: peer.deviceId })
-    this.store.enqueuePrompt({ clientId, text, seq: event.seq })
+    const attachments: Attachment[] = []
+    for (const id of attachmentIds) {
+      const attachment = this.store.getAttachment(id)
+      if (!attachment) return this.sendError(peer, 'unknown_attachment', `attachment ${id} does not exist; upload it again`)
+      attachments.push(attachment)
+    }
+    const event = this.record({ kind: 'user_message', clientId, text, deviceId: peer.deviceId, ...(attachments.length > 0 ? { attachments } : {}) })
+    this.store.enqueuePrompt({ clientId, text, seq: event.seq, attachments: attachmentIds })
     const queued = !(this.agent.connected && this.phase === 'ready')
     peer.send({ type: 'user_message_accepted', id: clientId, seq: event.seq, queued })
     void this.flushOutbox()
@@ -294,9 +373,64 @@ export class Conversation {
     if (!stored || stored.status !== 'open') return this.sendError(peer, 'unknown_card', `card ${cardId} is not waiting for an answer`)
     const problem = checkCardResponse(stored.card, response)
     if (problem) return this.sendError(peer, 'bad_response', problem)
+    if (stored.card.kind === 'credential') {
+      // Dismissed: the only answer a credential card takes here.
+      this.closeCard(cardId, 'answered', response, peer.deviceId)
+      return this.settleCredential(cardId, { status: 'cancelled' })
+    }
     const result = dshResult(stored.card.kind, response)
     const delivered = this.agent.respond(JSON.parse(stored.rpcId) as JsonRpcId, result)
     this.closeCard(cardId, 'answered', response, peer.deviceId, delivered ? undefined : result)
+  }
+
+  // ------------------------------------------------------------------ credential cards
+  //
+  // A tool in the agent needs a login the user has not saved. It opens a card here and waits; the
+  // user types the login on a device, which sends it to the gateway's POST /v1/cards/:id/credential
+  // and on to browserd (gateway.ts). Only the handle comes back here, and goes to the waiting tool.
+
+  /**
+   * Opens a credential card. `outcome` settles when the user answers or dismisses it, the agent
+   * stops waiting (`signal`), or the runtime restarts.
+   */
+  requestCredential(request: CredentialRequest, signal: AbortSignal): { cardId: string; outcome: Promise<CredentialOutcome> } {
+    const card: CredentialCard = { id: newCardId(), kind: 'credential', createdAt: Date.now(), ...request }
+    this.store.putCard({ card, rpcId: JSON.stringify(`credential:${card.id}`), status: 'open' })
+    this.record({ kind: 'card', card })
+    const outcome = new Promise<CredentialOutcome>(resolve => this.credentialWaiters.set(card.id, resolve))
+    const withdraw = () => {
+      if (!this.credentialWaiters.has(card.id) || this.store.getCard(card.id)?.status !== 'open') return
+      this.closeCard(card.id, 'canceled')
+      this.settleCredential(card.id, { status: 'aborted' })
+    }
+    if (signal.aborted) withdraw()
+    else signal.addEventListener('abort', withdraw, { once: true })
+    void outcome.then(() => signal.removeEventListener('abort', withdraw))
+    return { cardId: card.id, outcome }
+  }
+
+  /** A device starts answering: the open credential card, unless another device is already at it. */
+  beginCredentialAnswer(cardId: string): CredentialCard | undefined {
+    const stored = this.store.getCard(cardId)
+    if (!stored || stored.card.kind !== 'credential' || stored.status !== 'open' || this.answeringCredential.has(cardId)) return undefined
+    this.answeringCredential.add(cardId)
+    return stored.card
+  }
+
+  /** The login reached browserd (`result`), or did not (undefined: the card stays open). */
+  endCredentialAnswer(cardId: string, result?: { secretId: string; saved: boolean }, deviceId?: string): void {
+    this.answeringCredential.delete(cardId)
+    if (!result) return
+    const stored = this.store.getCard(cardId)
+    if (stored?.status !== 'open') return // the agent stopped waiting meanwhile
+    this.closeCard(cardId, 'answered', { action: 'provided', ...result }, deviceId)
+    this.settleCredential(cardId, { status: 'provided', ...result })
+  }
+
+  private settleCredential(cardId: string, outcome: CredentialOutcome): void {
+    const waiter = this.credentialWaiters.get(cardId)
+    this.credentialWaiters.delete(cardId)
+    waiter?.(outcome)
   }
 
   private async onAbort(peer: ClientPeer): Promise<void> {
@@ -307,6 +441,174 @@ export class Conversation {
     } catch (error) {
       this.sendError(peer, 'agent_unavailable', `could not stop the agent: ${(error as Error).message}`)
     }
+  }
+
+  // ------------------------------------------------------------------ settings
+
+  /**
+   * Asks agent-host for its settings state and fixes what differs: hands over keys from
+   * config.json and sends the custom endpoints. 'restarting' when that restarts the runtime.
+   * Agent images that predate settings answer -32601 and keep running with their own setup.
+   */
+  private async syncAgentSettings(): Promise<'ok' | 'restarting' | 'legacy'> {
+    let status: { hash?: unknown }
+    try {
+      status = await this.agent.request('circle/settings.status', undefined, SETTINGS_CALL_TIMEOUT_MS)
+    } catch (error) {
+      const e = error as RpcError
+      if (e.code === -32601) {
+        this.agentSupported = false
+        return 'legacy'
+      }
+      // An old agent-host forwards unknown methods to dsh, which may be restarting.
+      if (e.code === AgentHostErrors.runtimeUnavailable) return 'restarting'
+      this.log(`settings status failed: ${e.message}`)
+      return 'legacy'
+    }
+    this.agentSupported = true
+    if (!this.catalog) {
+      try {
+        const catalog = await this.agent.request<AgentCatalog>('circle/models.list', undefined, SETTINGS_CALL_TIMEOUT_MS)
+        if (Array.isArray(catalog?.providers) && catalog.providers.length > 0) this.catalog = catalog
+      } catch (error) {
+        this.log(`model catalog unavailable: ${(error as Error).message}`)
+      }
+    }
+    await this.deliverPendingCredentials()
+    const hash = this.options.settings.agentHash()
+    const routes = this.options.settings.agentRoutes()
+    // A fresh container has no settings file, which means no endpoints: nothing to restart for.
+    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0)) return 'ok'
+    try {
+      const result = await this.agent.request<{ restarting?: boolean }>('circle/settings.apply', { hash, providers: routes }, SETTINGS_CALL_TIMEOUT_MS)
+      this.log('sent the model endpoints to the agent')
+      return result?.restarting ? 'restarting' : 'ok'
+    } catch (error) {
+      this.log(`could not send the model endpoints: ${(error as Error).message}`)
+      return 'ok'
+    }
+  }
+
+  /** Keys from config.json: handed to the agent when it is next connected (now, if it is). */
+  queueCredentials(values: Record<string, string>, onDelivered: () => void): void {
+    if (Object.keys(values).length === 0) return
+    // Merge with keys still waiting, keeping every caller's callback.
+    const pending = (this.pendingCredentials ??= { values: {}, onDelivered: [] })
+    Object.assign(pending.values, values)
+    pending.onDelivered.push(onDelivered)
+    if (this.agent.connected && this.agentSupported) void this.deliverPendingCredentials()
+  }
+
+  private deliverPendingCredentials(): Promise<void> {
+    this.delivering ??= this.deliverOnce().finally(() => {
+      this.delivering = undefined
+    })
+    return this.delivering
+  }
+
+  private async deliverOnce(): Promise<void> {
+    const pending = this.pendingCredentials
+    if (!pending) return
+    for (const [name, value] of Object.entries(pending.values)) {
+      try {
+        await this.agent.request('circle/credentials.set', { name, value }, SETTINGS_CALL_TIMEOUT_MS)
+        if (pending.values[name] === value) delete pending.values[name] // a newer value waits for the next round
+        this.log(`handed ${name} from config.json to the agent`)
+      } catch (error) {
+        this.log(`could not hand ${name} to the agent: ${(error as Error).message}`)
+      }
+    }
+    if (Object.keys(pending.values).length === 0 && this.pendingCredentials === pending) {
+      this.pendingCredentials = undefined
+      for (const done of pending.onDelivered) done()
+    }
+  }
+
+  /** The model catalog of the connected agent, fetched on demand. */
+  async agentCatalog(): Promise<AgentCatalog | undefined> {
+    if (!this.catalog && this.agent.connected && this.agentSupported) {
+      try {
+        const catalog = await this.agent.request<AgentCatalog>('circle/models.list', undefined, SETTINGS_CALL_TIMEOUT_MS)
+        if (Array.isArray(catalog?.providers) && catalog.providers.length > 0) this.catalog = catalog
+      } catch {
+        // stays unknown
+      }
+    }
+    return this.catalog
+  }
+
+  agentSettingsInfo(): { connected: boolean; supported: boolean } {
+    return { connected: this.agent.connected, supported: this.agent.connected && this.agentSupported }
+  }
+
+  /**
+   * Puts changed settings into effect. New endpoints go to agent-host, which restarts the runtime;
+   * a new model alone restarts it here. Either way `runtime.started` initializes the new model.
+   * During a turn this waits until the agent is idle.
+   */
+  async applySettings(change: { modelChanged: boolean; providersChanged: boolean }): Promise<void> {
+    const settings = this.options.settings.get()
+    this.broadcast({ type: 'settings', settings: { ...settings, ...(this.options.settings.lastError() ? { lastError: this.options.settings.lastError() } : {}) } })
+    if (!this.agent.connected) return // the next connection starts with them
+    if (this.activity === 'running') {
+      this.pendingApply = { modelChanged: change.modelChanged || !!this.pendingApply?.modelChanged, providersChanged: change.providersChanged || !!this.pendingApply?.providersChanged }
+      this.log('settings changed during a turn; applying them when it ends')
+      return
+    }
+    this.pendingApply = undefined
+    if (change.providersChanged && this.agentSupported) {
+      const synced = await this.syncAgentSettings()
+      if (synced === 'restarting' || !change.modelChanged) return
+    }
+    if (change.modelChanged) {
+      this.log(`switching the agent to ${settings.model}${settings.reasoning ? ` (reasoning ${settings.reasoning})` : ''}`)
+      try {
+        await this.agent.request('circle/runtime.restart', undefined, 30_000)
+      } catch (error) {
+        this.log(`could not restart the runtime: ${(error as Error).message}`)
+      }
+    }
+  }
+
+  /** Relays a key to the agent's credential store. The value is not logged or kept. */
+  async setCredential(name: string, value: string | undefined): Promise<CredentialStatus> {
+    if (!this.agent.connected) throw new SettingsError(503, 'agent_offline', 'the agent is offline; try again when it is connected')
+    if (!this.agentSupported) throw new SettingsError(501, 'agent_outdated', 'this agent image cannot store keys yet; update circle-agent')
+    try {
+      return value === undefined
+        ? await this.agent.request<CredentialStatus>('circle/credentials.unset', { name }, SETTINGS_CALL_TIMEOUT_MS)
+        : await this.agent.request<CredentialStatus>('circle/credentials.set', { name, value }, SETTINGS_CALL_TIMEOUT_MS)
+    } catch (error) {
+      const e = error as RpcError
+      throw new SettingsError(e.code === -32602 ? 400 : 503, e.code === -32602 ? 'invalid' : 'agent_unavailable', e.message)
+    }
+  }
+
+  async credentialStatus(names: string[]): Promise<Record<string, CredentialStatus> | undefined> {
+    if (!this.agent.connected || !this.agentSupported || names.length === 0) return undefined
+    try {
+      const result = await this.agent.request<{ credentials?: Record<string, CredentialStatus> }>('circle/credentials.status', { names }, SETTINGS_CALL_TIMEOUT_MS)
+      return result?.credentials
+    } catch {
+      return undefined
+    }
+  }
+
+  // ------------------------------------------------------------------ reminders
+
+  /**
+   * A timed reminder came due: record it for every device and hand it to the agent through the
+   * outbox (so it waits there while the agent is away), which tells the user in its own words.
+   */
+  remind(reminder: Reminder, now = Date.now()): void {
+    const event = this.record({ kind: 'reminder_due', reminder })
+    this.store.enqueuePrompt({ clientId: `reminder:${reminder.id}:${reminder.dueAt ?? now}`, text: reminderPrompt(reminder, now), seq: event.seq, attachments: [] })
+    void this.flushOutbox()
+  }
+
+  /** Live, non-history frames (reminder changes) for every synced device. */
+  broadcast(message: ServerMessage): void {
+    for (const peer of this.synced) peer.send(message)
   }
 
   // ------------------------------------------------------------------ helpers
@@ -323,8 +625,9 @@ export class Conversation {
         for (const item of this.store.outbox()) {
           if (!this.agent.connected || this.phase !== 'ready') return
           try {
+            const contentBlocks = promptBlocks(item.text, await this.prepareAttachments(item))
             // session/query also understands dsh's native commands (/compact, /plan, /goal ...).
-            await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks: [{ type: 'text', text: item.text }] })
+            await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks })
             this.store.removeFromOutbox(item.clientId)
           } catch (error) {
             const e = error as RpcError
@@ -344,6 +647,35 @@ export class Conversation {
       this.flushing = undefined
     })
     return this.flushing
+  }
+
+  /**
+   * Gets a queued message's attachments ready for the agent: images as bytes, other files
+   * saved in the container first (agent-host answers with the path the model can read).
+   */
+  private async prepareAttachments(item: OutboxItem): Promise<PromptAttachment[]> {
+    const prepared: PromptAttachment[] = []
+    for (const id of item.attachments) {
+      const attachment = this.store.getAttachment(id)
+      const data = this.store.attachmentData(id)
+      if (!attachment || !data) throw new RpcError(-32000, `attachment ${id} is gone`)
+      if (attachment.kind === 'image') {
+        prepared.push({ kind: 'image', name: attachment.name, mimeType: attachment.mimeType, data })
+        continue
+      }
+      let saved: { path?: unknown }
+      try {
+        saved = await this.agent.request('circle/attachment.save', { id, name: attachment.name, data: Buffer.from(data).toString('base64') }, ATTACHMENT_SAVE_TIMEOUT_MS)
+      } catch (error) {
+        const e = error as RpcError
+        // An agent image from before attachments: agent-host passes the method on to dsh, which does not know it.
+        if (e.code === -32601) throw new RpcError(e.code, 'the agent cannot receive files yet; update the agent image')
+        throw error
+      }
+      if (typeof saved?.path !== 'string') throw new RpcError(-32000, 'the agent did not say where it saved the file')
+      prepared.push({ kind: 'file', name: attachment.name, mimeType: attachment.mimeType, size: attachment.size, path: saved.path })
+    }
+    return prepared
   }
 
   private closeCard(cardId: string, reason: 'answered' | 'canceled' | 'aborted', response?: CardResponse, deviceId?: string, undelivered?: unknown): void {
@@ -372,3 +704,5 @@ export class Conversation {
     peer.send({ type: 'error', code, message })
   }
 }
+
+const newCardId = () => `card_${randomUUID().replaceAll('-', '').slice(0, 16)}`

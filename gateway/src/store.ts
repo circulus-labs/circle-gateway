@@ -1,14 +1,31 @@
 // Single-user mode persistence: one SQLite file (node:sqlite, no native dependency).
 // Holds the server identity, paired devices, one-time setup codes, the conversation event
-// log, cards, prompts waiting for the agent, and connector grants. Device and agent credentials
-// are stored as SHA-256 hashes; connector refresh tokens are sealed by connectors.ts.
+// log, cards, prompts waiting for the agent, attachments users sent (bytes included),
+// connector grants, the user's reminders, and the mirror of the agent's paper library (PDFs
+// included). Device and agent credentials are stored as SHA-256 hashes; connector
+// refresh tokens are sealed by connectors.ts.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { Card, CardCloseReason, CardResponse, ConversationEvent, DeviceInfo } from '@circle/protocol'
+import type {
+  Attachment,
+  Card,
+  CardCloseReason,
+  CardResponse,
+  ConversationEvent,
+  DeviceInfo,
+  Paper,
+  PaperDocument,
+  PaperDocumentInfo,
+  PaperDocumentInput,
+  PaperDocumentKind,
+  PaperInput,
+  Reminder,
+} from '@circle/protocol'
 
 export const hashSecret = (secret: string) => createHash('sha256').update(secret).digest('hex')
+const sha256 = (data: Uint8Array) => createHash('sha256').update(data).digest('hex')
 export const newSecret = (bytes = 32) => randomBytes(bytes).toString('base64url')
 
 /** Distributes `Omit` over a union, so each event kind keeps its own fields. */
@@ -40,6 +57,8 @@ export interface OutboxItem {
   clientId: string
   text: string
   seq: number
+  /** Attachment ids, in order. */
+  attachments: string[]
 }
 
 const SCHEMA = `
@@ -91,10 +110,67 @@ CREATE TABLE IF NOT EXISTS connector_tools (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (connector_id, tool)
 );
+CREATE TABLE IF NOT EXISTS plugins (
+  id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plugin_tools (
+  plugin_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  policy TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (plugin_id, tool)
+);
 CREATE TABLE IF NOT EXISTS outbox (
   client_id TEXT PRIMARY KEY,
   text TEXT NOT NULL,
-  seq INTEGER NOT NULL
+  seq INTEGER NOT NULL,
+  attachments TEXT
+);
+CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reminders (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  notes TEXT,
+  due_date TEXT,
+  due_at INTEGER,
+  completed_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  fired_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS reminders_pending ON reminders (due_at) WHERE completed_at IS NULL AND fired_at IS NULL;
+CREATE TABLE IF NOT EXISTS papers (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  authors TEXT,
+  year INTEGER,
+  source TEXT NOT NULL,
+  pages INTEGER NOT NULL,
+  added_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  size INTEGER NOT NULL DEFAULT 0,
+  pdf BLOB,
+  sha256 TEXT
+);
+CREATE TABLE IF NOT EXISTS paper_documents (
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (kind, name)
 );
 `
 
@@ -106,6 +182,22 @@ export class Store {
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
     this.db.exec(SCHEMA)
+    this.migrate()
+  }
+
+  /** Brings databases created by older versions up to SCHEMA. */
+  private migrate(): void {
+    const outbox = this.db.prepare('PRAGMA table_info(outbox)').all() as Array<{ name: string }>
+    if (!outbox.some(c => c.name === 'attachments')) this.db.exec('ALTER TABLE outbox ADD COLUMN attachments TEXT')
+    // Papers mirrored before the PDF's hash was kept: add it, and hash the PDFs already here so
+    // the agent does not send them again.
+    const papers = this.db.prepare('PRAGMA table_info(papers)').all() as Array<{ name: string }>
+    if (!papers.some(c => c.name === 'sha256')) {
+      this.db.exec('ALTER TABLE papers ADD COLUMN sha256 TEXT')
+      const rows = this.db.prepare('SELECT id, pdf FROM papers WHERE pdf IS NOT NULL').all() as Array<{ id: string; pdf: Uint8Array }>
+      const update = this.db.prepare('UPDATE papers SET sha256 = ? WHERE id = ?')
+      for (const row of rows) update.run(sha256(row.pdf), row.id)
+    }
   }
 
   close(): void {
@@ -311,22 +403,191 @@ export class Store {
       .run(connectorId, tool, policy, now)
   }
 
+  // ------------------------------------------------------------------ plugins
+
+  /** A plugin is on until the user turns it off. */
+  pluginEnabled(pluginId: string): boolean {
+    const row = this.db.prepare('SELECT enabled FROM plugins WHERE id = ?').get(pluginId) as { enabled: number } | undefined
+    return row === undefined || row.enabled === 1
+  }
+
+  setPluginEnabled(pluginId: string, enabled: boolean, now = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO plugins (id, enabled, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`,
+      )
+      .run(pluginId, enabled ? 1 : 0, now)
+  }
+
+  /** Tool policies the user changed for a plugin (tool name → allow / ask / deny). */
+  pluginToolPolicies(pluginId: string): Map<string, string> {
+    const rows = this.db.prepare('SELECT tool, policy FROM plugin_tools WHERE plugin_id = ?').all(pluginId) as Array<{ tool: string; policy: string }>
+    return new Map(rows.map(r => [r.tool, r.policy]))
+  }
+
+  /** Sets one plugin tool's policy; `undefined` goes back to the default. Kept while the plugin is off. */
+  setPluginToolPolicy(pluginId: string, tool: string, policy: string | undefined, now = Date.now()): void {
+    if (policy === undefined) {
+      this.db.prepare('DELETE FROM plugin_tools WHERE plugin_id = ? AND tool = ?').run(pluginId, tool)
+      return
+    }
+    this.db
+      .prepare(
+        `INSERT INTO plugin_tools (plugin_id, tool, policy, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(plugin_id, tool) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at`,
+      )
+      .run(pluginId, tool, policy, now)
+  }
+
   // ------------------------------------------------------------------ outbox
 
   enqueuePrompt(item: OutboxItem): void {
-    this.db.prepare('INSERT OR IGNORE INTO outbox (client_id, text, seq) VALUES (?, ?, ?)').run(item.clientId, item.text, item.seq)
+    this.db
+      .prepare('INSERT OR IGNORE INTO outbox (client_id, text, seq, attachments) VALUES (?, ?, ?, ?)')
+      .run(item.clientId, item.text, item.seq, item.attachments.length > 0 ? JSON.stringify(item.attachments) : null)
   }
 
   outbox(): OutboxItem[] {
-    return (this.db.prepare('SELECT client_id, text, seq FROM outbox ORDER BY seq').all() as Array<{ client_id: string; text: string; seq: number }>).map(r => ({
-      clientId: r.client_id,
-      text: r.text,
-      seq: r.seq,
-    }))
+    const rows = this.db.prepare('SELECT client_id, text, seq, attachments FROM outbox ORDER BY seq').all() as Array<{
+      client_id: string
+      text: string
+      seq: number
+      attachments: string | null
+    }>
+    return rows.map(r => ({ clientId: r.client_id, text: r.text, seq: r.seq, attachments: r.attachments ? (JSON.parse(r.attachments) as string[]) : [] }))
   }
 
   removeFromOutbox(clientId: string): void {
     this.db.prepare('DELETE FROM outbox WHERE client_id = ?').run(clientId)
+  }
+
+  // ------------------------------------------------------------------ attachments
+
+  putAttachment(attachment: Attachment, deviceId: string, data: Uint8Array, now = Date.now()): void {
+    this.db
+      .prepare('INSERT INTO attachments (id, name, mime_type, size, kind, device_id, created_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(attachment.id, attachment.name, attachment.mimeType, attachment.size, attachment.kind, deviceId, now, data)
+  }
+
+  /** An attachment's description, without its bytes. */
+  getAttachment(id: string): Attachment | undefined {
+    const row = this.db.prepare('SELECT id, name, mime_type, size, kind FROM attachments WHERE id = ?').get(id) as AttachmentRow | undefined
+    return row && toAttachment(row)
+  }
+
+  attachmentData(id: string): Uint8Array | undefined {
+    const row = this.db.prepare('SELECT data FROM attachments WHERE id = ?').get(id) as { data: Uint8Array } | undefined
+    return row?.data
+  }
+
+  // ------------------------------------------------------------------ reminders
+
+  putReminder(r: Reminder): void {
+    this.db
+      .prepare(
+        `INSERT INTO reminders (id, title, notes, due_date, due_at, completed_at, created_at, updated_at, created_by, fired_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET title = excluded.title, notes = excluded.notes, due_date = excluded.due_date,
+           due_at = excluded.due_at, completed_at = excluded.completed_at, updated_at = excluded.updated_at, fired_at = excluded.fired_at`,
+      )
+      .run(r.id, r.title, r.notes ?? null, r.dueDate ?? null, r.dueAt ?? null, r.completedAt ?? null, r.createdAt, r.updatedAt, r.createdBy, r.firedAt ?? null)
+  }
+
+  getReminder(id: string): Reminder | undefined {
+    const row = this.db.prepare('SELECT * FROM reminders WHERE id = ?').get(id) as ReminderRow | undefined
+    return row && toReminder(row)
+  }
+
+  /** Open reminders (oldest first), then up to `completedLimit` completed ones, newest first. */
+  listReminders(completedLimit: number): Reminder[] {
+    const open = this.db.prepare('SELECT * FROM reminders WHERE completed_at IS NULL ORDER BY created_at').all() as unknown as ReminderRow[]
+    const done = this.db.prepare('SELECT * FROM reminders WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMIT ?').all(completedLimit) as unknown as ReminderRow[]
+    return [...open, ...done].map(toReminder)
+  }
+
+  /** Open timed reminders the agent has not been told about, soonest first. */
+  unfiredReminders(dueBy: number): Reminder[] {
+    const rows = this.db
+      .prepare('SELECT * FROM reminders WHERE completed_at IS NULL AND fired_at IS NULL AND due_at IS NOT NULL AND due_at <= ? ORDER BY due_at')
+      .all(dueBy) as unknown as ReminderRow[]
+    return rows.map(toReminder)
+  }
+
+  /** When the next unfired timed reminder is due, if any. */
+  nextReminderDue(): number | undefined {
+    const row = this.db.prepare('SELECT MIN(due_at) AS at FROM reminders WHERE completed_at IS NULL AND fired_at IS NULL AND due_at IS NOT NULL').get() as { at: number | null }
+    return row.at ?? undefined
+  }
+
+  deleteReminder(id: string): boolean {
+    return this.db.prepare('DELETE FROM reminders WHERE id = ?').run(id).changes === 1
+  }
+
+  // ------------------------------------------------------------------ papers
+
+  /** Adds or updates a paper's details; its PDF (if any) stays. */
+  putPaper(id: string, input: PaperInput, now = Date.now()): Paper {
+    this.db
+      .prepare(
+        `INSERT INTO papers (id, title, authors, year, source, pages, added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET title = excluded.title, authors = excluded.authors, year = excluded.year,
+           source = excluded.source, pages = excluded.pages, updated_at = excluded.updated_at`,
+      )
+      .run(id, input.title, input.authors?.length ? JSON.stringify(input.authors) : null, input.year ?? null, input.source, input.pages, input.addedAt ?? now, now)
+    return this.getPaper(id)!
+  }
+
+  /** Stores a paper's PDF and its SHA-256. False when the paper is unknown (send its details first). */
+  putPaperPdf(id: string, data: Uint8Array, now = Date.now()): boolean {
+    return this.db.prepare('UPDATE papers SET pdf = ?, size = ?, sha256 = ?, updated_at = ? WHERE id = ?').run(data, data.length, sha256(data), now, id).changes === 1
+  }
+
+  getPaper(id: string): Paper | undefined {
+    const row = this.db.prepare(`SELECT ${PAPER_COLUMNS} FROM papers WHERE id = ?`).get(id) as PaperRow | undefined
+    return row && toPaper(row)
+  }
+
+  listPapers(): Paper[] {
+    const rows = this.db.prepare(`SELECT ${PAPER_COLUMNS} FROM papers ORDER BY added_at DESC, id DESC`).all() as unknown as PaperRow[]
+    return rows.map(toPaper)
+  }
+
+  paperPdf(id: string): Uint8Array | undefined {
+    const row = this.db.prepare('SELECT pdf FROM papers WHERE id = ?').get(id) as { pdf: Uint8Array | null } | undefined
+    return row?.pdf ?? undefined
+  }
+
+  deletePaper(id: string): boolean {
+    return this.db.prepare('DELETE FROM papers WHERE id = ?').run(id).changes === 1
+  }
+
+  putPaperDocument(kind: PaperDocumentKind, name: string, input: PaperDocumentInput, now = Date.now()): PaperDocumentInfo {
+    this.db
+      .prepare(
+        `INSERT INTO paper_documents (kind, name, title, content, updated_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (kind, name) DO UPDATE SET title = excluded.title, content = excluded.content, updated_at = excluded.updated_at`,
+      )
+      .run(kind, name, input.title, input.content, now)
+    return { kind, name, title: input.title, size: Buffer.byteLength(input.content), updatedAt: now }
+  }
+
+  listPaperDocuments(): PaperDocumentInfo[] {
+    const rows = this.db
+      .prepare('SELECT kind, name, title, length(CAST(content AS BLOB)) AS size, updated_at FROM paper_documents ORDER BY updated_at DESC')
+      .all() as unknown as Array<{ kind: PaperDocumentKind; name: string; title: string; size: number; updated_at: number }>
+    return rows.map(r => ({ kind: r.kind, name: r.name, title: r.title, size: r.size, updatedAt: r.updated_at }))
+  }
+
+  getPaperDocument(kind: PaperDocumentKind, name: string): PaperDocument | undefined {
+    const row = this.db.prepare('SELECT kind, name, title, content, updated_at FROM paper_documents WHERE kind = ? AND name = ?').get(kind, name) as
+      | { kind: PaperDocumentKind; name: string; title: string; content: string; updated_at: number }
+      | undefined
+    return row && { kind: row.kind, name: row.name, title: row.title, content: row.content, size: Buffer.byteLength(row.content), updatedAt: row.updated_at }
+  }
+
+  deletePaperDocument(kind: PaperDocumentKind, name: string): boolean {
+    return this.db.prepare('DELETE FROM paper_documents WHERE kind = ? AND name = ?').run(kind, name).changes === 1
   }
 
   /** True when a user message with this client id was already recorded (duplicate send). */
@@ -350,6 +611,67 @@ interface EventRow {
   data: string
 }
 const toEvent = (row: EventRow): ConversationEvent => ({ seq: row.seq, time: row.time, kind: row.kind, ...JSON.parse(row.data) }) as ConversationEvent
+
+interface AttachmentRow {
+  id: string
+  name: string
+  mime_type: string
+  size: number
+  kind: 'image' | 'file'
+}
+const toAttachment = (row: AttachmentRow): Attachment => ({ id: row.id, name: row.name, mimeType: row.mime_type, size: row.size, kind: row.kind })
+
+interface ReminderRow {
+  id: string
+  title: string
+  notes: string | null
+  due_date: string | null
+  due_at: number | null
+  completed_at: number | null
+  created_at: number
+  updated_at: number
+  created_by: 'user' | 'agent'
+  fired_at: number | null
+}
+const toReminder = (row: ReminderRow): Reminder => ({
+  id: row.id,
+  title: row.title,
+  ...(row.notes !== null ? { notes: row.notes } : {}),
+  ...(row.due_date !== null ? { dueDate: row.due_date } : {}),
+  ...(row.due_at !== null ? { dueAt: row.due_at } : {}),
+  completed: row.completed_at !== null,
+  ...(row.completed_at !== null ? { completedAt: row.completed_at } : {}),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  createdBy: row.created_by,
+  ...(row.fired_at !== null ? { firedAt: row.fired_at } : {}),
+})
+
+interface PaperRow {
+  id: string
+  title: string
+  authors: string | null
+  year: number | null
+  source: string
+  pages: number
+  added_at: number
+  updated_at: number
+  size: number
+  sha256: string | null
+}
+const PAPER_COLUMNS = 'id, title, authors, year, source, pages, added_at, updated_at, size, sha256'
+const toPaper = (row: PaperRow): Paper => ({
+  id: row.id,
+  title: row.title,
+  ...(row.authors ? { authors: JSON.parse(row.authors) as string[] } : {}),
+  ...(row.year !== null ? { year: row.year } : {}),
+  source: row.source,
+  pages: row.pages,
+  size: row.size,
+  ...(row.sha256 ? { sha256: row.sha256 } : {}),
+  addedAt: row.added_at,
+  updatedAt: row.updated_at,
+})
 
 interface CardRow {
   id: string

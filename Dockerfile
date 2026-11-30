@@ -11,9 +11,11 @@ RUN npm install -g "pnpm@${PNPM_VERSION}" && npm cache clean --force
 WORKDIR /src
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY protocol/package.json protocol/
+COPY e2e/package.json e2e/
 COPY gateway/package.json gateway/
 RUN pnpm install --frozen-lockfile
 COPY protocol protocol
+COPY e2e e2e
 COPY gateway gateway
 RUN pnpm -r build \
  && pnpm --filter @circle/gateway deploy --prod --legacy /out/gateway

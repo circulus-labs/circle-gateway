@@ -3,39 +3,86 @@
 //   client entry (public)     GET /v1/info · POST /v1/pair · GET/DELETE /v1/devices · GET /v1/history
 //                             GET /v1/connectors · POST /v1/connectors/:id/connect · DELETE /v1/connectors/:id
 //                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
+//                             GET /v1/plugins · PUT /v1/plugins/:id (on / off) · PUT /v1/plugins/:id/tools/:tool
+//                             PUT/DELETE /v1/plugins/:id/keys/:name (relayed to the agent's credential store)
+//                             POST /v1/attachments · GET /v1/attachments/:id
+//                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
+//                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
+//                             GET /v1/papers · GET /v1/papers/:id/pdf · GET /v1/papers/documents/:kind/:name
+//                             GET/POST /v1/secrets · PUT/DELETE /v1/secrets/:id · POST /v1/cards/:id/credential
+//                             WS /v1/browser (home mode, with browserd)
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
 //                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
+//                             GET /v1/agent/plugins
+//                             GET/POST /v1/agent/reminders · PATCH/DELETE /v1/agent/reminders/:id
+//                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
+//                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
+//                             POST /v1/agent/credential-requests (answers once the user has)
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
+  ATTACHMENT_SIZE_LIMIT,
+  IMAGE_MIME_TYPES,
+  PAPER_DOCUMENT_KINDS,
+  PAPER_DOCUMENT_LIMIT,
+  PAPER_DOCUMENT_NAME,
+  PAPER_ID,
+  PAPER_PDF_LIMIT,
   PROTOCOL_VERSION,
+  SECRET_ID,
   WS_AUTH_PREFIX,
   WS_SUBPROTOCOL,
   parseClientMessage,
+  parsePaperDocumentInput,
+  parsePaperInput,
+  parseReminderInput,
+  parseSettingsPatch,
+  type CredentialRequest,
+  type SettingsResponse,
+  type PaperDocumentKind,
+  type PapersResponse,
   type HistoryResponse,
   type ConnectResponse,
   type ToolPolicyRequest,
+  type PluginEnabledRequest,
+  type PluginsResponse,
   type ConnectorsResponse,
   type InfoResponse,
   type PairResponse,
+  type Reminder,
+  type RemindersResponse,
   type ServerMessage,
+  type UploadAttachmentResponse,
+  type CredentialAnswer,
+  type CredentialAnswerResponse,
+  type SecretInfo,
+  type SecretInput,
+  type SecretsResponse,
+  SECRET_POLICIES,
 } from '@circle/protocol'
 import { AgentCloseCodes } from './agent-link.js'
+import { BrowserdAdmin, BrowserdError } from './browser.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
 import { Conversation, type ClientPeer } from './conversation.js'
+import { PluginError, Plugins } from './plugins.js'
+import { ReminderNotFound, Reminders } from './reminders.js'
+import { ModelSettingsStore, SettingsError } from './settings.js'
 import { hashSecret, Store } from './store.js'
 
 export interface GatewayOptions {
   store: Store
   /** Plain-text agent credential; only its hash is compared. */
   agentToken: string
+  /** The model (`provider/model`) until settings say otherwise. */
   model: string
+  /** config.json: seeds the settings on install, imported again when its settings change (settings.ts). */
+  configFile?: string
   cwd: string
   sessionId: string
   client: { host: string; port: number }
@@ -49,6 +96,11 @@ export interface GatewayOptions {
    */
   publicUrl?: string
   keepaliveMs?: number
+  /**
+   * browserd's admin socket (home mode in the agent container): turns on the "secrets" and
+   * "browser" features, i.e. /v1/secrets and the live view at WS /v1/browser.
+   */
+  browserAdminSocket?: string
   log?: (line: string) => void
 }
 
@@ -59,6 +111,9 @@ const PAIR_FAILURE_WINDOW_MS = 10 * 60_000
 export class Gateway {
   readonly conversation: Conversation
   readonly connectors: Connectors
+  readonly plugins: Plugins
+  readonly reminders: Reminders
+  readonly settings: ModelSettingsStore
   private readonly store: Store
   private readonly log: (line: string) => void
   private readonly agentTokenHash: Buffer
@@ -67,19 +122,28 @@ export class Gateway {
   private readonly clientWss: WebSocketServer
   private readonly agentWss: WebSocketServer
   private pairFailures: number[] = []
+  private readonly browserd: BrowserdAdmin | undefined
 
   constructor(private readonly options: GatewayOptions) {
     this.store = options.store
     this.log = options.log ?? (() => {})
     this.agentTokenHash = Buffer.from(hashSecret(options.agentToken), 'hex')
     this.connectors = options.connectors ?? new Connectors({ store: options.store, key: randomBytes(32), log: this.log })
+    this.plugins = new Plugins(options.store, this.log)
+    this.settings = new ModelSettingsStore(options.store, options.model)
     this.conversation = new Conversation({
       store: options.store,
-      model: options.model,
+      settings: this.settings,
       cwd: options.cwd,
       sessionId: options.sessionId,
       keepaliveMs: options.keepaliveMs ?? 30_000,
       log: this.log,
+    })
+    this.reminders = new Reminders({
+      store: options.store,
+      log: this.log,
+      onChange: (reminder, deleted) => this.conversation.broadcast(deleted ? { type: 'reminder_deleted', id: reminder.id } : { type: 'reminder', reminder }),
+      onDue: reminder => this.conversation.remind(reminder),
     })
     this.clientWss = new WebSocketServer({
       noServer: true,
@@ -87,20 +151,38 @@ export class Gateway {
       handleProtocols: protocols => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
     })
     this.agentWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 })
+    this.browserd = options.browserAdminSocket ? new BrowserdAdmin(options.browserAdminSocket) : undefined
   }
 
   /** Starts both entry points; resolves with their base URLs. */
   async start(): Promise<{ client: string; agent: string }> {
+    if (this.options.configFile) this.importConfig(this.options.configFile)
     this.clientServer = createServer((req, res) => void this.onClientHttp(req, res).catch(error => this.fail(res, error)))
     this.clientServer.on('upgrade', (req, socket, head) => this.onClientUpgrade(req, socket, head))
     this.agentServer = createServer((req, res) => void this.onAgentHttp(req, res).catch(error => this.fail(res, error)))
     this.agentServer.on('upgrade', (req, socket, head) => this.onAgentUpgrade(req, socket, head))
     const client = await listen(this.clientServer, this.options.client.host, this.options.client.port)
     const agent = await listen(this.agentServer, this.options.agent.host, this.options.agent.port)
+    this.reminders.start()
     return { client, agent }
   }
 
+  /** Imports config.json (settings.ts explains when); its keys go to the agent and then leave the file. */
+  private importConfig(path: string): void {
+    const result = this.settings.importFile(path)
+    for (const problem of result.problems) this.log(`config: ${problem}`)
+    if (result.imported) this.log(`config: imported the settings in ${path} (model ${this.settings.get().model})`)
+    const names = Object.keys(result.credentials)
+    if (names.length === 0) return
+    this.log(`config: ${names.join(', ')} will be handed to the agent, then removed from ${path}`)
+    this.conversation.queueCredentials(result.credentials, () => {
+      if (this.settings.stripCredentials(path)) this.log(`config: the agent has the keys; removed them from ${path}`)
+      else this.log(`config: the agent has the keys, but ${path} is not writable; delete its "credentials" yourself`)
+    })
+  }
+
   async stop(): Promise<void> {
+    this.reminders.stop()
     for (const ws of this.clientWss.clients) ws.close(1012, 'gateway restarting')
     this.conversation.agent.close(1012, 'gateway restarting')
     for (const ws of this.agentWss.clients) ws.terminate()
@@ -131,9 +213,101 @@ export class Gateway {
     if (!route.includes(' /v1/agent/')) return json(res, 404, { error: 'not found' })
     if (!this.isAgent(req)) return json(res, 401, { error: 'unauthorized' })
     if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
+    if (route === 'GET /v1/agent/plugins') return json(res, 200, { plugins: this.plugins.forAgent() })
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
+    if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
+    if (route.startsWith(`${req.method} /v1/agent/papers/`)) return this.onAgentPapers(req, res, route)
+    if (route.startsWith(`${req.method} /v1/agent/credential-requests`)) return this.onCredentialRequest(req, res, route)
     json(res, 404, { error: 'not found' })
+  }
+
+  /**
+   * A tool in the agent asks the user for a site login (feature "secrets"). Opens a credential card
+   * and answers when it ends: the moment the user submits or dismisses it, however long that takes.
+   * Closing the request withdraws the card. The answer carries a handle for browser_fill_secret,
+   * never the login.
+   */
+  private async onCredentialRequest(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    if (!this.browserd) return json(res, 404, { error: 'not_found', message: 'this server has no credential store' })
+    if (route !== 'POST /v1/agent/credential-requests') return json(res, 404, { error: 'not found' })
+    let body: Record<string, unknown>
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>
+    } catch {
+      return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+    }
+    const origin = siteOrigin(body.origin)
+    if (!origin) return json(res, 400, { error: 'invalid', message: 'origin must be an https URL, e.g. https://login.example.com' })
+    const text = (value: unknown, max: number) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined)
+    const name = text(body.name, 100)
+    const reason = text(body.reason, 500)
+    const toolCallId = text(body.toolCallId, 200)
+    const gone = new AbortController()
+    res.on('close', () => {
+      if (!res.writableFinished) gone.abort()
+    })
+    const { cardId, outcome } = this.conversation.requestCredential(
+      { origin, ...(name ? { name } : {}), ...(reason ? { reason } : {}), ...(toolCallId ? { toolCallId } : {}) },
+      gone.signal,
+    )
+    this.log(`credential requested for ${origin} (${cardId})`)
+    const result = await outcome
+    if (!res.destroyed) json(res, 200, { cardId, ...result })
+  }
+
+  /** The agent mirrors its paper library here (see @circle/protocol, Papers). Every change tells devices to refetch. */
+  private async onAgentPapers(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    try {
+      await this.agentPapers(req, res, route)
+    } catch (error) {
+      if ((error as Error).message !== 'body too large') throw error
+      json(res, 413, { error: 'too_large', message: 'the body is too large' })
+    }
+  }
+
+  private async agentPapers(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    const doc = /^(PUT|DELETE) \/v1\/agent\/papers\/documents\/([a-z]+)\/([^/]+)$/.exec(route)
+    if (doc) {
+      const kind = doc[2] as PaperDocumentKind
+      const name = safeDecode(doc[3]!)
+      if (!PAPER_DOCUMENT_KINDS.includes(kind) || !name || !PAPER_DOCUMENT_NAME.test(name)) return json(res, 400, { error: 'invalid', message: 'unknown document kind or bad name' })
+      if (doc[1] === 'DELETE') {
+        this.store.deletePaperDocument(kind, name)
+        this.papersChanged()
+        return json(res, 200, { ok: true })
+      }
+      const input = parsePaperDocumentInput(await readJson(req, PAPER_DOCUMENT_LIMIT))
+      if ('error' in input) return json(res, 400, { error: 'invalid', message: input.error })
+      const info = this.store.putPaperDocument(kind, name, input)
+      this.papersChanged()
+      return json(res, 200, info)
+    }
+    const pdf = /^PUT \/v1\/agent\/papers\/(p\d+)\/pdf$/.exec(route)
+    if (pdf) {
+      if (!PAPER_ID.test(pdf[1]!)) return json(res, 400, { error: 'invalid', message: 'bad paper id' })
+      const data = await readBytes(req, PAPER_PDF_LIMIT)
+      if (!data.subarray(0, 1024).toString('latin1').includes('%PDF-')) return json(res, 400, { error: 'invalid', message: 'not a PDF' })
+      if (!this.store.putPaperPdf(pdf[1]!, data)) return json(res, 404, { error: 'not_found', message: `paper ${pdf[1]} does not exist; PUT its details first` })
+      this.papersChanged()
+      return json(res, 200, this.store.getPaper(pdf[1]!))
+    }
+    const one = /^(PUT|DELETE) \/v1\/agent\/papers\/(p\d+)$/.exec(route)
+    if (!one || !PAPER_ID.test(one[2]!)) return json(res, 404, { error: 'not found' })
+    if (one[1] === 'DELETE') {
+      this.store.deletePaper(one[2]!)
+      this.papersChanged()
+      return json(res, 200, { ok: true })
+    }
+    const input = parsePaperInput(await readJson(req, MAX_BODY))
+    if ('error' in input) return json(res, 400, { error: 'invalid', message: input.error })
+    const paper = this.store.putPaper(one[2]!, input)
+    this.papersChanged()
+    json(res, 200, paper)
+  }
+
+  private papersChanged(): void {
+    this.conversation.broadcast({ type: 'papers_changed' })
   }
 
   /** Runs a connector operation, mapping ConnectorError to its status and code. */
@@ -146,14 +320,67 @@ export class Gateway {
     }
   }
 
+  /** A plugin's key: checked against the catalog, then relayed like a model key (never kept here). */
+  private async onPluginKey(req: IncomingMessage, res: ServerResponse, deviceId: string, method: 'PUT' | 'DELETE', id: string, name: string): Promise<void> {
+    try {
+      this.plugins.checkKey(id, name)
+    } catch (error) {
+      if (!(error instanceof PluginError)) throw error
+      return json(res, 404, { error: error.code, message: error.message })
+    }
+    let value: string | undefined
+    if (method === 'PUT') {
+      let body: Partial<CredentialRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<CredentialRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      if (typeof body?.value !== 'string' || body.value.trim() === '') return json(res, 400, { error: 'invalid', message: 'value must be a non-empty string' })
+      value = body.value.trim()
+    }
+    try {
+      await this.conversation.setCredential(name, value)
+    } catch (error) {
+      if (!(error instanceof SettingsError)) throw error
+      return json(res, error.status, { error: error.code, message: error.message })
+    }
+    this.log(`device ${deviceId} ${value === undefined ? 'removed' : 'set'} the key ${name} for plugin ${id}`)
+    const keys = await this.conversation.credentialStatus(this.plugins.keyNames())
+    return json(res, 200, this.plugins.get(id, keys))
+  }
+
+  private pluginCall(res: ServerResponse, run: () => unknown): void {
+    try {
+      json(res, 200, run())
+    } catch (error) {
+      if (!(error instanceof PluginError)) throw error
+      json(res, error.code === 'unknown' ? 404 : 400, { error: error.code, message: error.message })
+    }
+  }
+
   // ------------------------------------------------------------------ client entry
 
   private onClientUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
-    if (pathOf(req) !== '/v1/client') return reject(socket, 404, 'Not Found')
+    const path = pathOf(req)
+    if (path !== '/v1/client' && !(path === '/v1/browser' && this.browserd)) return reject(socket, 404, 'Not Found')
     const token = bearer(req) ?? subprotocolToken(req)
     const deviceId = token ? this.store.authenticateDevice(token) : undefined
     if (!deviceId) return reject(socket, 401, 'Unauthorized')
+    if (path === '/v1/browser') return this.clientWss.handleUpgrade(req, socket, head, ws => this.onBrowserView(ws))
     this.clientWss.handleUpgrade(req, socket, head, ws => this.onClientConnection(ws, deviceId))
+  }
+
+  /** WS /v1/browser: the agent's browser, live, for as long as the device watches. */
+  private onBrowserView(ws: WebSocket): void {
+    const stop = this.browserd!.subscribe(
+      event => {
+        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event))
+      },
+      () => ws.close(1011, 'browserd went away'),
+    )
+    ws.on('close', stop)
+    ws.on('error', () => {})
   }
 
   private onClientConnection(ws: WebSocket, deviceId: string): void {
@@ -199,7 +426,7 @@ export class Gateway {
     // Clients authenticate with a bearer token, never cookies, so any origin may call the API.
     res.setHeader('access-control-allow-origin', '*')
     res.setHeader('access-control-allow-headers', 'authorization, content-type')
-    res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
+    res.setHeader('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
     if (req.method === 'OPTIONS') return void res.writeHead(204).end()
 
     const url = new URL(req.url ?? '/', 'http://gateway')
@@ -214,6 +441,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
+        features: ['reminders', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : [])],
       }
       return json(res, 200, info)
     }
@@ -264,6 +492,48 @@ export class Gateway {
         return { ok: true }
       })
     }
+    if (route === 'GET /v1/plugins') {
+      const body: PluginsResponse = { plugins: this.plugins.list(await this.conversation.credentialStatus(this.plugins.keyNames())) }
+      return json(res, 200, body)
+    }
+    const pluginKey = /^(PUT|DELETE) \/v1\/plugins\/([\w-]+)\/keys\/([\w-]+)$/.exec(route)
+    if (pluginKey) return this.onPluginKey(req, res, deviceId, pluginKey[1] as 'PUT' | 'DELETE', pluginKey[2]!, pluginKey[3]!)
+    const pluginTool = /^PUT \/v1\/plugins\/([\w-]+)\/tools\/([\w-]+)$/.exec(route)
+    const pluginSwitch = /^PUT \/v1\/plugins\/([\w-]+)$/.exec(route)
+    if (pluginTool || pluginSwitch) {
+      let body: Partial<ToolPolicyRequest & PluginEnabledRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<ToolPolicyRequest & PluginEnabledRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      // The answer replaces the client's copy of the plugin, so it carries the key states too.
+      const keys = await this.conversation.credentialStatus(this.plugins.keyNames())
+      return this.pluginCall(res, () =>
+        pluginTool ? this.plugins.setPolicy(pluginTool[1]!, pluginTool[2]!, body?.policy, keys) : this.plugins.setEnabled(pluginSwitch![1]!, body?.enabled, keys),
+      )
+    }
+    if (route.startsWith(`${req.method} /v1/secrets`)) return this.onSecrets(req, res, route, deviceId)
+    const credentialAnswer = /^POST \/v1\/cards\/(card_[\w-]+)\/credential$/.exec(route)
+    if (credentialAnswer) return this.onCredentialAnswer(req, res, credentialAnswer[1]!, deviceId)
+    if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
+    if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
+    if (route === 'GET /v1/papers') {
+      const body: PapersResponse = { papers: this.store.listPapers(), documents: this.store.listPaperDocuments() }
+      return json(res, 200, body)
+    }
+    const paperPdf = /^GET \/v1\/papers\/(p\d+)\/pdf$/.exec(route)
+    if (paperPdf) return this.onPaperPdf(res, paperPdf[1]!)
+    const paperDoc = /^GET \/v1\/papers\/documents\/([a-z]+)\/([^/]+)$/.exec(route)
+    if (paperDoc) {
+      const kind = paperDoc[1] as PaperDocumentKind
+      const name = safeDecode(paperDoc[2]!)
+      const found = PAPER_DOCUMENT_KINDS.includes(kind) && name ? this.store.getPaperDocument(kind, name) : undefined
+      return found ? json(res, 200, found) : json(res, 404, { error: 'not_found', message: 'no such note or translation' })
+    }
+    if (route === 'POST /v1/attachments') return this.onUpload(req, res, url, deviceId)
+    const download = /^GET \/v1\/attachments\/(att_[\w-]+)$/.exec(route)
+    if (download) return this.onDownload(res, download[1]!)
     if (route === 'GET /v1/history') {
       const since = Number(url.searchParams.get('since') ?? 0)
       const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 200), 1), 1000)
@@ -273,6 +543,180 @@ export class Gateway {
       return json(res, 200, body)
     }
     json(res, 404, { error: 'not found' })
+  }
+
+  /** Site credentials: handed to browserd, never stored or logged here; only their metadata comes back. */
+  private async onSecrets(req: IncomingMessage, res: ServerResponse, route: string, deviceId: string): Promise<void> {
+    const browserd = this.browserd
+    if (!browserd) return json(res, 404, { error: 'not_found', message: 'this server has no credential store' })
+    try {
+      if (route === 'GET /v1/secrets') return json(res, 200, await browserd.call<SecretsResponse>('secrets.list'))
+      if (route === 'POST /v1/secrets') {
+        let input: SecretInput
+        try {
+          input = JSON.parse(await readBody(req)) as SecretInput
+        } catch {
+          return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+        }
+        if (input.policy !== undefined && !SECRET_POLICIES.includes(input.policy)) return json(res, 400, { error: 'invalid', message: 'policy is "auto" or "ask"' })
+        const { secret } = await browserd.call<{ secret: SecretInfo }>('secrets.create', { input })
+        this.log(`credential ${secret.id} added by ${deviceId}`)
+        return json(res, 200, secret)
+      }
+      const one = /^(PUT|DELETE) \/v1\/secrets\/([^/]+)$/.exec(route)
+      const id = one ? safeDecode(one[2]!) : undefined
+      if (!one || !id || !SECRET_ID.test(id)) return json(res, 404, { error: 'not_found' })
+      if (one[1] === 'DELETE') {
+        const { deleted } = await browserd.call<{ deleted: boolean }>('secrets.delete', { id })
+        if (!deleted) return json(res, 404, { error: 'not_found', message: 'no such credential' })
+        this.log(`credential ${id} deleted by ${deviceId}`)
+        return json(res, 200, { ok: true })
+      }
+      let input: SecretInput
+      try {
+        input = JSON.parse(await readBody(req)) as SecretInput
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      const { secret } = await browserd.call<{ secret: SecretInfo }>('secrets.set', { id, input })
+      this.log(`credential ${id} saved by ${deviceId}`)
+      return json(res, 200, secret)
+    } catch (error) {
+      if (!(error instanceof BrowserdError)) throw error
+      if (error.code.startsWith('secret_')) return json(res, 400, { error: 'invalid', message: error.message })
+      return json(res, 503, { error: 'unavailable', message: error.message })
+    }
+  }
+
+  /**
+   * A device answers a credential card with the login the agent asked for. It goes straight to
+   * browserd (saved, or for this task only); the card closes with the handle, which is all the
+   * agent gets.
+   */
+  private async onCredentialAnswer(req: IncomingMessage, res: ServerResponse, cardId: string, deviceId: string): Promise<void> {
+    const browserd = this.browserd
+    if (!browserd) return json(res, 404, { error: 'not_found', message: 'this server has no credential store' })
+    let answer: CredentialAnswer
+    try {
+      answer = JSON.parse(await readBody(req)) as CredentialAnswer
+    } catch {
+      return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+    }
+    if (typeof answer?.password !== 'string' || !answer.password) return json(res, 400, { error: 'invalid', message: 'a password is required' })
+    if (typeof answer.username !== 'string') return json(res, 400, { error: 'invalid', message: 'username must be a string' })
+    if (answer.policy !== undefined && !SECRET_POLICIES.includes(answer.policy)) return json(res, 400, { error: 'invalid', message: 'policy is "auto" or "ask"' })
+    const card = this.conversation.beginCredentialAnswer(cardId)
+    if (!card) return json(res, 404, { error: 'unknown_card', message: 'this card is no longer waiting for a login' })
+    const save = answer.save !== false
+    let result: CredentialAnswerResponse | undefined
+    try {
+      const input: SecretInput = {
+        name: typeof answer.name === 'string' && answer.name.trim() ? answer.name.trim() : (card.name ?? new URL(card.origin).hostname),
+        origins: Array.isArray(answer.origins) && answer.origins.length > 0 ? answer.origins : [card.origin],
+        username: answer.username,
+        password: answer.password,
+        ...(typeof answer.totpSeed === 'string' && answer.totpSeed.trim() ? { totpSeed: answer.totpSeed } : {}),
+        ...(answer.policy ? { policy: answer.policy } : {}),
+      }
+      const { secret } = await browserd.call<{ secret: SecretInfo }>('secrets.create', { input, temporary: !save })
+      result = { secretId: secret.id, saved: save }
+      this.log(`credential ${secret.id} provided for ${card.origin} by ${deviceId}${save ? '' : ' (this task only)'}`)
+      return json(res, 200, result)
+    } catch (error) {
+      if (!(error instanceof BrowserdError)) throw error
+      if (error.code.startsWith('secret_')) return json(res, 400, { error: 'invalid', message: error.message })
+      return json(res, 503, { error: 'unavailable', message: error.message })
+    } finally {
+      this.conversation.endCredentialAnswer(cardId, result, deviceId)
+    }
+  }
+
+  /** Model settings, provider keys (relayed to the agent, never stored or logged here) and the model list. */
+  private async onSettings(req: IncomingMessage, res: ServerResponse, route: string, deviceId: string): Promise<void> {
+    try {
+      if (route === 'GET /v1/settings') return json(res, 200, await this.settingsResponse())
+      if (route === 'GET /v1/models') return json(res, 200, this.settings.models(await this.conversation.agentCatalog()))
+      if (route === 'PATCH /v1/settings') {
+        let body: unknown
+        try {
+          body = JSON.parse(await readBody(req))
+        } catch {
+          return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+        }
+        const patch = parseSettingsPatch(body)
+        if ('error' in patch) return json(res, 400, { error: 'invalid', message: patch.error })
+        const change = this.settings.update(patch, await this.conversation.agentCatalog())
+        if (change.modelChanged || change.providersChanged) {
+          this.log(`device ${deviceId} changed the model settings (revision ${change.settings.revision}, model ${change.settings.model})`)
+          await this.conversation.applySettings(change)
+        }
+        return json(res, 200, await this.settingsResponse())
+      }
+      const credential = /^(PUT|DELETE) \/v1\/settings\/credentials\/([\w-]+)$/.exec(route)
+      if (credential) {
+        const name = credential[2]!
+        this.settings.checkCredentialName(name, await this.conversation.agentCatalog())
+        let value: string | undefined
+        if (credential[1] === 'PUT') {
+          let body: Partial<CredentialRequest> | undefined
+          try {
+            body = JSON.parse(await readBody(req)) as Partial<CredentialRequest>
+          } catch {
+            return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+          }
+          if (typeof body?.value !== 'string' || body.value.trim() === '') return json(res, 400, { error: 'invalid', message: 'value must be a non-empty string' })
+          value = body.value
+        }
+        const status = await this.conversation.setCredential(name, value)
+        this.log(`device ${deviceId} ${value === undefined ? 'removed' : 'set'} the key ${name}`)
+        return json(res, 200, status)
+      }
+      return json(res, 404, { error: 'not found' })
+    } catch (error) {
+      if (error instanceof SettingsError) {
+        const body: Record<string, unknown> = { error: error.code, message: error.message }
+        if (error.status === 409) body.settings = await this.settingsResponse()
+        return json(res, error.status, body)
+      }
+      throw error
+    }
+  }
+
+  private async settingsResponse(): Promise<SettingsResponse> {
+    const settings = this.settings.get()
+    const catalog = await this.conversation.agentCatalog()
+    const credentials = await this.conversation.credentialStatus(this.settings.credentialNames(catalog, settings))
+    const lastError = this.settings.lastError()
+    return { ...settings, ...(credentials ? { credentials } : {}), agent: this.conversation.agentSettingsInfo(), ...(lastError ? { lastError } : {}) }
+  }
+
+  /** The reminders API, shared by devices (`user`) and the agent; `route` is `METHOD /v1/reminders…`. */
+  private async onReminders(req: IncomingMessage, res: ServerResponse, route: string, by: Reminder['createdBy']): Promise<void> {
+    if (route === 'GET /v1/reminders') {
+      const body: RemindersResponse = { reminders: this.reminders.list() }
+      return json(res, 200, body)
+    }
+    const one = /^(PATCH|DELETE) \/v1\/reminders\/(rem_[\w-]+)$/.exec(route)
+    if (route !== 'POST /v1/reminders' && !one) return json(res, 404, { error: 'not found' })
+    try {
+      if (one?.[1] === 'DELETE') {
+        this.reminders.remove(one[2]!)
+        return json(res, 200, { ok: true })
+      }
+      let body: unknown
+      try {
+        body = JSON.parse(await readBody(req))
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      const input = parseReminderInput(body, one ? 'update' : 'create')
+      if ('error' in input) return json(res, 400, { error: 'invalid', message: input.error })
+      if (one) return json(res, 200, this.reminders.update(one[2]!, input))
+      return json(res, 201, this.reminders.create(input, by))
+    } catch (error) {
+      if (error instanceof ReminderNotFound) return json(res, 404, { error: 'not_found', message: error.message })
+      throw error
+    }
   }
 
   private async onPair(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -296,6 +740,65 @@ export class Gateway {
     this.log(`paired device ${paired.deviceId} (${name})`)
     const response: PairResponse = paired
     json(res, 200, response)
+  }
+
+  /** POST /v1/attachments?name=…: the body is the file. Stored until the message that uses it is sent (and kept for history). */
+  private async onUpload(req: IncomingMessage, res: ServerResponse, url: URL, deviceId: string): Promise<void> {
+    const declared = Number(req.headers['content-length'] ?? NaN)
+    if (declared > ATTACHMENT_SIZE_LIMIT) {
+      req.resume()
+      return json(res, 413, { error: 'too_large', message: `files can be up to ${ATTACHMENT_SIZE_LIMIT / 1024 / 1024} MB` })
+    }
+    let data: Buffer
+    try {
+      data = await readBytes(req, ATTACHMENT_SIZE_LIMIT)
+    } catch (error) {
+      if ((error as Error).message === 'body too large') return json(res, 413, { error: 'too_large', message: `files can be up to ${ATTACHMENT_SIZE_LIMIT / 1024 / 1024} MB` })
+      throw error
+    }
+    if (data.length === 0) return json(res, 400, { error: 'invalid', message: 'the file is empty' })
+    const name = fileName(url.searchParams.get('name'))
+    const declaredType = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase()
+    const sniffed = imageType(data)
+    // An image only when the bytes say so: dsh refuses images whose bytes do not match their type.
+    const kind = sniffed && (declaredType === sniffed || declaredType.startsWith('image/') || declaredType === '' || declaredType === 'application/octet-stream') ? 'image' : 'file'
+    const mimeType = kind === 'image' ? sniffed! : /^[\w.+-]+\/[\w.+-]+$/.test(declaredType) ? declaredType : 'application/octet-stream'
+    const attachment: UploadAttachmentResponse = { id: `att_${randomUUID().replaceAll('-', '').slice(0, 20)}`, name, mimeType, size: data.length, kind }
+    this.store.putAttachment(attachment, deviceId, data)
+    this.log(`device ${deviceId} uploaded ${attachment.id} (${kind}, ${data.length} bytes)`)
+    json(res, 201, attachment)
+  }
+
+  private onDownload(res: ServerResponse, id: string): void {
+    const attachment = this.store.getAttachment(id)
+    const data = attachment && this.store.attachmentData(id)
+    if (!attachment || !data) return json(res, 404, { error: 'not found' })
+    res.writeHead(200, {
+      'content-type': attachment.mimeType,
+      'content-length': String(data.length),
+      'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(attachment.name)}`,
+      'content-security-policy': 'sandbox',
+      'x-content-type-options': 'nosniff',
+      // Attachments never change; devices may keep them.
+      'cache-control': 'private, max-age=31536000, immutable',
+    })
+    res.end(data)
+  }
+
+  /** A paper's PDF, to show in the client's reader. */
+  private onPaperPdf(res: ServerResponse, id: string): void {
+    const paper = this.store.getPaper(id)
+    const data = paper && this.store.paperPdf(id)
+    if (!paper || !data) return json(res, 404, { error: 'not_found', message: paper ? 'the PDF has not arrived yet' : `no paper ${id}` })
+    res.writeHead(200, {
+      'content-type': 'application/pdf',
+      'content-length': String(data.length),
+      'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(`${paper.title.slice(0, 120)}.pdf`)}`,
+      'content-security-policy': 'sandbox',
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'private, no-cache',
+    })
+    res.end(data)
   }
 
   /** The provider sends the user's browser here after consent; answer with a page they can close. */
@@ -371,6 +874,75 @@ function readBody(req: IncomingMessage): Promise<string> {
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
     req.on('error', reject)
   })
+}
+
+function readBytes(req: IncomingMessage, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        req.removeAllListeners('data')
+        req.resume() // drain the rest so the 413 reaches the client
+        reject(new Error('body too large'))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('error', reject)
+  })
+}
+
+/** A JSON body up to `limit` bytes; undefined when it is not JSON (the parsers then say what is wrong). */
+async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
+  const data = await readBytes(req, limit)
+  try {
+    return JSON.parse(data.toString('utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+/** decodeURIComponent that answers undefined for malformed escapes. */
+/** The origin of an https URL (plain http only for this machine), or undefined. */
+function siteOrigin(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  let url: URL
+  try {
+    url = new URL(value.trim())
+  } catch {
+    return undefined
+  }
+  const local = ['localhost', '127.0.0.1'].includes(url.hostname)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) return undefined
+  if (!url.hostname.includes('.') && !local) return undefined
+  return url.origin
+}
+
+function safeDecode(text: string): string | undefined {
+  try {
+    return decodeURIComponent(text)
+  } catch {
+    return undefined
+  }
+}
+
+/** A display name from the client: no directories, no control characters, not too long. */
+function fileName(raw: string | null): string {
+  const base = (raw ?? '').split(/[\\/]/).pop() ?? ''
+  const clean = base.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200)
+  return clean === '' || clean === '.' || clean === '..' ? 'file' : clean
+}
+
+/** The image type the bytes start with, if it is one dsh accepts. */
+function imageType(data: Buffer): (typeof IMAGE_MIME_TYPES)[number] | undefined {
+  if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png'
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  if (data.length >= 6 && /^GIF8[79]a$/.test(data.subarray(0, 6).toString('latin1'))) return 'image/gif'
+  if (data.length >= 12 && data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp'
+  return undefined
 }
 
 const pathOf = (req: IncomingMessage) => new URL(req.url ?? '/', 'http://gateway').pathname

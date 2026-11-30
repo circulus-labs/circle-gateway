@@ -2,9 +2,11 @@
 # The agent dials out to the gateway over the compose network and publishes no port;
 # only the gateway's client entry is published (to loopback; expose it the way you prefer).
 #
-#   cp .env.example .env        # put the model key(s) in .env
-#   docker compose up -d
+#   ./setup.sh                  # writes config/config.json (model, keys) and .env (port), then starts
 #   docker compose logs gateway # the first start prints a one-time setup code
+#
+# config/config.json seeds the model settings and hands provider keys to the agent (they are
+# removed from the file afterwards); later changes come from the clients' settings. See README.
 name: circle
 
 services:
@@ -13,7 +15,9 @@ services:
     image: circle-gateway:dev
     restart: unless-stopped
     environment:
-      CIRCLE_MODEL: ${CIRCLE_MODEL:-deepseek/deepseek-flash}
+      # The model until config.json or a device sets one.
+      CIRCLE_MODEL: ${CIRCLE_MODEL:-openai/gpt-6-luna}
+      GATEWAY_CONFIG_FILE: /run/circle-config/config.json
       # Generated on first start; the agent reads it from the shared volume.
       GATEWAY_AGENT_TOKEN_FILE: /run/circle-agent/token
       # Optional: a Google OAuth client (Desktop app type) enables the Gmail connector.
@@ -25,6 +29,8 @@ services:
       - gateway-data:/data
       - agent-credential:/run/circle-agent
       - ./secrets:/run/circle-secrets:ro
+      # Writable: the gateway removes the keys from config.json once the agent has them.
+      - ./config:/run/circle-config
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
@@ -34,11 +40,11 @@ services:
     restart: unless-stopped
     init: false              # tini is already the entrypoint
     depends_on: [gateway]
-    # Model keys go to the agent only; the gateway never sees them.
-    env_file:
-      - path: .env
-        required: false
+    # Provider keys live in the agent's credential store (on agent-data), set through config.json
+    # or the clients' settings. They are not in its environment, where the agent's own commands
+    # could print them.
     environment:
+      TZ: ${TZ:-Asia/Singapore}
       CIRCLE_GATEWAY_URL: ws://gateway:8081/v1/agent
       CIRCLE_AGENT_TOKEN_FILE: /run/circle-agent/token
       CIRCLE_AGENT_HOST: 127.0.0.1   # /healthz for the image's healthcheck only
@@ -46,7 +52,11 @@ services:
       - agent-data:/data             # dsh sessions and storages, agent home
       - agent-workspace:/workspace   # the agent's working folder
       - agent-credential:/run/circle-agent:ro
+      - agent-keys:/keys             # seals the stored logins; do not back it up together with /data
     cap_drop: [ALL]
+    # The entrypoint starts as root to give browserd and the home server their own system user,
+    # then drops every process to its user (which loses these). See circle-agent scripts/entrypoint.sh.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETUID, SETGID]
     security_opt:
       - no-new-privileges:true
     pids_limit: 512
@@ -56,4 +66,5 @@ volumes:
   gateway-data:
   agent-data:
   agent-workspace:
+  agent-keys:
   agent-credential:
