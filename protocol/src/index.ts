@@ -295,8 +295,10 @@ export interface InfoResponse {
  * - reminders: the user's reminders (GET /v1/reminders …), the 日程 panel
  * - settings: model settings (GET/PATCH /v1/settings, provider keys, GET /v1/models), the 模型 settings pane
  * - papers: the paper library the agent keeps (GET /v1/papers …), the 文献 panel
+ * - plugins: the agent's Circle plugins, their switches and tool permissions (GET /v1/plugins …),
+ *   the 插件 settings pane
  */
-export type Feature = 'reminders' | 'settings' | 'papers'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -377,6 +379,52 @@ export interface ConnectResponse {
 /** PUT /v1/connectors/:id/tools/:tool (auth): change one tool's policy; answers the updated ConnectorInfo. */
 export interface ToolPolicyRequest {
   policy: ToolPolicy
+}
+
+/**
+ * A Circle dsh plugin in the agent (circle-plugins), e.g. 文献 (papers) or 日程 (reminders). Unlike
+ * a connector it needs no account; the user can turn it off, and set each tool like a connector's.
+ * Its tools use the same shape as a connector's (`access`, `policy`, `defaultPolicy`).
+ */
+export interface PluginInfo {
+  /** Stable id, e.g. `papers`. */
+  id: string
+  name: string
+  description: string
+  /** Off: the agent gets none of its tools (the tool policies are kept). */
+  enabled: boolean
+  tools: ConnectorTool[]
+  /** API keys for outside services the plugin calls (e.g. OpenAlex for 文献); may be empty. */
+  keys: PluginKey[]
+}
+/**
+ * One key a plugin can use. The value goes to the agent's credential store, like a model
+ * provider's key (`PUT /v1/plugins/:id/keys/:name` with a CredentialRequest): write-only, and
+ * never kept by the gateway.
+ */
+export interface PluginKey {
+  /** The credential name the plugin reads, e.g. `OPENALEX_API_KEY`. */
+  name: string
+  title: string
+  /** What it unlocks, and what happens without it. */
+  description: string
+  /** Where to get one. */
+  url?: string
+  /** Absent while the agent is offline or cannot report it. */
+  status?: CredentialStatus
+}
+export interface PluginsResponse {
+  plugins: PluginInfo[]
+}
+/** `PUT /v1/plugins/:id`. */
+export interface PluginEnabledRequest {
+  enabled: boolean
+}
+/** One plugin as the agent sees it (`GET /v1/agent/plugins`): its switch and each tool's policy. */
+export interface AgentPlugin {
+  id: string
+  enabled: boolean
+  tools: Record<string, ToolPolicy>
 }
 
 /**

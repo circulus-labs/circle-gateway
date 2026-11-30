@@ -110,6 +110,18 @@ CREATE TABLE IF NOT EXISTS connector_tools (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (connector_id, tool)
 );
+CREATE TABLE IF NOT EXISTS plugins (
+  id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plugin_tools (
+  plugin_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  policy TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (plugin_id, tool)
+);
 CREATE TABLE IF NOT EXISTS outbox (
   client_id TEXT PRIMARY KEY,
   text TEXT NOT NULL,
@@ -389,6 +401,43 @@ export class Store {
          ON CONFLICT(connector_id, tool) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at`,
       )
       .run(connectorId, tool, policy, now)
+  }
+
+  // ------------------------------------------------------------------ plugins
+
+  /** A plugin is on until the user turns it off. */
+  pluginEnabled(pluginId: string): boolean {
+    const row = this.db.prepare('SELECT enabled FROM plugins WHERE id = ?').get(pluginId) as { enabled: number } | undefined
+    return row === undefined || row.enabled === 1
+  }
+
+  setPluginEnabled(pluginId: string, enabled: boolean, now = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO plugins (id, enabled, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`,
+      )
+      .run(pluginId, enabled ? 1 : 0, now)
+  }
+
+  /** Tool policies the user changed for a plugin (tool name → allow / ask / deny). */
+  pluginToolPolicies(pluginId: string): Map<string, string> {
+    const rows = this.db.prepare('SELECT tool, policy FROM plugin_tools WHERE plugin_id = ?').all(pluginId) as Array<{ tool: string; policy: string }>
+    return new Map(rows.map(r => [r.tool, r.policy]))
+  }
+
+  /** Sets one plugin tool's policy; `undefined` goes back to the default. Kept while the plugin is off. */
+  setPluginToolPolicy(pluginId: string, tool: string, policy: string | undefined, now = Date.now()): void {
+    if (policy === undefined) {
+      this.db.prepare('DELETE FROM plugin_tools WHERE plugin_id = ? AND tool = ?').run(pluginId, tool)
+      return
+    }
+    this.db
+      .prepare(
+        `INSERT INTO plugin_tools (plugin_id, tool, policy, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(plugin_id, tool) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at`,
+      )
+      .run(pluginId, tool, policy, now)
   }
 
   // ------------------------------------------------------------------ outbox
