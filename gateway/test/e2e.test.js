@@ -160,3 +160,38 @@ test('devices see the agent go offline and can reconnect when it is back', async
   assert.equal((await back.request('GET', '/e2e/info')).json().deviceId, state.deviceId)
   back.close()
 })
+
+test('a stopping relay tells its clients, and takes no new connections meanwhile', async () => {
+  const other = new Relay({ database: ':memory:', host: '127.0.0.1', port: 0, agentTokens: ['another-credential'], version: 'test', keepaliveMs: 0 })
+  const url = (await other.start()).replace('http', 'ws') + '/v2/agent'
+  const { WebSocket: Ws } = await import('ws')
+  const connect = () => new Ws(url, { headers: { authorization: 'Bearer another-credential' } })
+  const polite = connect()
+  await new Promise(resolve => polite.once('open', resolve))
+  const closed = new Promise(resolve => polite.once('close', code => resolve(code)))
+  let late
+  polite.once('close', () => {
+    late = new Promise(resolve => {
+      const ws = connect()
+      ws.once('open', () => resolve('connected'))
+      ws.once('error', () => resolve('refused'))
+    })
+  })
+  const before = Date.now()
+  await other.stop()
+  assert.equal(await closed, 1012)
+  assert.equal(await late, 'refused')
+  assert.ok(Date.now() - before < 3000)
+
+  // A client that never answers the goodbye does not hold it up for long.
+  const third = new Relay({ database: ':memory:', host: '127.0.0.1', port: 0, agentTokens: ['another-credential'], version: 'test', keepaliveMs: 0 })
+  const stuckUrl = (await third.start()).replace('http', 'ws') + '/v2/agent'
+  const stuck = new Ws(stuckUrl, { headers: { authorization: 'Bearer another-credential' } })
+  stuck.on('error', () => {})
+  await new Promise(resolve => stuck.once('open', resolve))
+  stuck._socket.pause()
+  const start = Date.now()
+  await third.stop()
+  assert.ok(Date.now() - start < 3000)
+  stuck.terminate()
+})

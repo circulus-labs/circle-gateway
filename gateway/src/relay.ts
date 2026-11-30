@@ -24,6 +24,9 @@ import {
   type RelayToDevice,
 } from '@circle/e2e'
 
+/** How long stopping waits for clients to finish the closing handshake. */
+const GOODBYE_MS = 1_000
+
 export interface RelayOptions {
   /** SQLite file, or ':memory:'. */
   database: string
@@ -166,8 +169,16 @@ export class Relay {
 
   async stop(): Promise<void> {
     for (const timer of this.timers) clearInterval(timer)
-    for (const ws of [...this.agents.values(), ...[...this.conns.values()].map(c => c.ws)]) ws.terminate()
-    await new Promise<void>(resolve => (this.server ? this.server.close(() => resolve()) : resolve()))
+    // No new connections from here on, or a device reconnecting right away would keep the server open.
+    const stopped = new Promise<void>(resolve => (this.server ? this.server.close(() => resolve()) : resolve()))
+    // Then say goodbye: some clients only notice a closing handshake, not a connection cut off.
+    const open = [...this.agents.values(), ...[...this.conns.values()].map(c => c.ws)]
+    await Promise.race([
+      Promise.all(open.map(ws => new Promise<void>(resolve => (ws.once('close', () => resolve()), ws.close(1012, 'relay restarting'))))),
+      new Promise<void>(resolve => setTimeout(resolve, GOODBYE_MS)),
+    ])
+    for (const ws of open) ws.terminate()
+    await stopped
     this.store.close()
   }
 
