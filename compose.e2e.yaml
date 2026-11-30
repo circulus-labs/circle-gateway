@@ -1,0 +1,81 @@
+# Plan B, self-hosted (circle-docs/e2e-relay.md): the relay, the only thing devices reach, and one
+# agent container that runs its own home server and dials out to the relay. Everything between a
+# device and the agent is end-to-end encrypted; the relay forwards ciphertext.
+#
+#   (cd ../circle-agent && docker build --build-context circle-plugins=../circle-plugins \
+#      --build-context circle-gateway=../circle-gateway -t circle-agent:e2e .)   # agent image with the home server
+#   docker compose -f compose.e2e.yaml up -d --build
+#   docker compose -f compose.e2e.yaml logs agent | grep -A1 'Pair one'   # the first pairing code
+#   pnpm build && pnpm chat pair 'circle://pair?…'      # then: pnpm chat
+#
+# Provider keys: set them from a paired device's settings, or put a config.json (see
+# config.example.json) at ./config/e2e/config.json before the first start.
+# CIRCLE_AGENT_DATA_VOLUME / CIRCLE_AGENT_WORKSPACE_VOLUME reuse existing agent volumes (stop the
+# other stack's agent first: two runtimes must not share them).
+name: circle-e2e
+
+services:
+  relay:
+    build: .
+    image: circle-gateway:e2e
+    entrypoint: ["node", "/opt/circle-gateway/dist/relay-bin.js"]
+    restart: unless-stopped
+    environment:
+      RELAY_HOST: 0.0.0.0
+      RELAY_PORT: 8090
+      RELAY_DATA_DIR: /data
+      # Generated on first start; the agent reads it from the shared volume.
+      RELAY_AGENT_TOKEN_FILE: /run/circle-agent/token
+    ports:
+      - "127.0.0.1:${RELAY_PORT:-8090}:8090"
+    volumes:
+      - relay-data:/data
+      - relay-credential:/run/circle-agent
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  agent:
+    image: ${CIRCLE_AGENT_IMAGE:-circle-agent:e2e}   # built from circle-agent (see above)
+    restart: unless-stopped
+    init: false
+    depends_on: [relay]
+    environment:
+      TZ: ${TZ:-Asia/Singapore}
+      CIRCLE_MODEL: ${CIRCLE_MODEL:-openai/gpt-6-luna}
+      CIRCLE_RELAY_URL: ws://relay:8090/v2/agent
+      CIRCLE_RELAY_TOKEN_FILE: /run/circle-relay/token
+      # Goes into pairing codes: the relay as devices reach it.
+      CIRCLE_RELAY_PUBLIC_URL: ${CIRCLE_RELAY_PUBLIC_URL:-http://127.0.0.1:8090}
+      GATEWAY_CONFIG_FILE: /run/circle-config/config.json
+      CIRCLE_AGENT_HOST: 127.0.0.1   # /healthz for the image's healthcheck only
+    volumes:
+      - agent-data:/data
+      - agent-workspace:/workspace
+      - agent-keys:/keys   # seals the stored logins; do not back it up together with agent-data
+      - relay-credential:/run/circle-relay:ro
+      - ./config/e2e:/run/circle-config
+    cap_drop: [ALL]
+    # The entrypoint starts as root to give browserd and the home server their own system user,
+    # then drops every process to its user (which loses these). See circle-agent scripts/entrypoint.sh.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2g
+
+volumes:
+  relay-data:
+  relay-credential:
+  agent-data:
+    name: ${CIRCLE_AGENT_DATA_VOLUME:-circle-e2e_agent-data}
+  agent-workspace:
+    name: ${CIRCLE_AGENT_WORKSPACE_VOLUME:-circle-e2e_agent-workspace}
+  # Belongs with agent-data: logins stored there open only with this key.
+  agent-keys:
+    name: ${CIRCLE_AGENT_KEYS_VOLUME:-circle-e2e_agent-keys}

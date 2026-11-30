@@ -1,0 +1,178 @@
+// /v1/secrets and WS /v1/browser against a fake browserd admin socket.
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import WebSocket from 'ws'
+import { AGENT_TOKEN, connectClient, pair, startGateway } from './helpers.js'
+
+const MADE_UP = 'made-up-pw-0000'
+
+async function fakeBrowserd() {
+  const dir = mkdtempSync(join(tmpdir(), 'circle-bd-'))
+  const path = join(dir, 'admin.sock')
+  const store = new Map()
+  const viewers = new Set()
+  const created = []
+  const server = createServer(socket => {
+    socket.setEncoding('utf8')
+    let buffer = ''
+    socket.on('close', () => viewers.delete(socket))
+    socket.on('data', chunk => {
+      buffer += chunk
+      let i
+      while ((i = buffer.indexOf('\n')) >= 0) {
+        const { id, method, params } = JSON.parse(buffer.slice(0, i))
+        buffer = buffer.slice(i + 1)
+        const reply = body => socket.write(`${JSON.stringify({ id, ...body })}\n`)
+        if (method === 'view.subscribe') {
+          viewers.add(socket)
+          reply({ result: { subscribed: true } })
+          socket.write(`${JSON.stringify({ event: 'frame', mime: 'image/jpeg', data: 'AAAA', url: 'https://example.com/' })}\n`)
+        } else if (method === 'secrets.list') reply({ result: { secrets: [...store.values()] } })
+        else if (method === 'secrets.set') {
+          if (!params.input.origins?.length) return reply({ error: { code: 'secret_invalid', message: 'list 1 to 20 sites' } })
+          const info = { id: params.id, name: params.input.name, origins: params.input.origins, username: params.input.username ?? '', hasPassword: true, hasTotp: false, hint: '••••00', createdAt: 1, updatedAt: 1 }
+          store.set(params.id, info)
+          reply({ result: { secret: info } })
+        } else if (method === 'secrets.create') {
+          created.push(params)
+          const id = `made-${created.length}`
+          const info = { id, name: params.input.name, origins: params.input.origins, username: params.input.username ?? '', hasPassword: true, hasTotp: false, hint: '••••00', policy: params.input.policy ?? 'auto', createdAt: 1, updatedAt: 1, ...(params.temporary ? { temporary: true } : {}) }
+          if (!params.temporary) store.set(id, info)
+          reply({ result: { secret: info } })
+        } else if (method === 'secrets.delete') reply({ result: { deleted: store.delete(params.id) } })
+      }
+    })
+  })
+  await new Promise(r => server.listen(path, r))
+  return { path, created, close: () => { server.close(); rmSync(dir, { recursive: true, force: true }) } }
+}
+
+test('without browserd there are no credential or browser features', async () => {
+  const gw = await startGateway()
+  try {
+    const info = await (await fetch(`${gw.http}/v1/info`)).json()
+    assert.ok(!info.features.includes('secrets'))
+    const { token } = await pair(gw)
+    assert.equal((await fetch(`${gw.http}/v1/secrets`, { headers: { authorization: `Bearer ${token}` } })).status, 404)
+  } finally {
+    await gw.stop()
+  }
+})
+
+test('credentials are relayed to browserd and never logged; the live view streams', async () => {
+  const bd = await fakeBrowserd()
+  const gw = await startGateway({ browserAdminSocket: bd.path })
+  try {
+    assert.ok((await (await fetch(`${gw.http}/v1/info`)).json()).features.includes('secrets'))
+    const { token } = await pair(gw)
+    const auth = { authorization: `Bearer ${token}` }
+    assert.equal((await fetch(`${gw.http}/v1/secrets`)).status, 401)
+    const put = await fetch(`${gw.http}/v1/secrets/ntu-portal`, { method: 'PUT', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'NTU', origins: ['https://*.ntu.edu.sg'], username: 'u1', password: MADE_UP }) })
+    assert.equal(put.status, 200)
+    const saved = await put.json()
+    assert.equal(saved.id, 'ntu-portal')
+    assert.ok(!JSON.stringify(saved).includes(MADE_UP))
+    const bad = await fetch(`${gw.http}/v1/secrets/x`, { method: 'PUT', headers: auth, body: JSON.stringify({ origins: [] }) })
+    assert.equal(bad.status, 400)
+    assert.equal((await fetch(`${gw.http}/v1/secrets/Bad_Id`, { method: 'PUT', headers: auth, body: '{}' })).status, 404)
+    assert.deepEqual((await (await fetch(`${gw.http}/v1/secrets`, { headers: auth })).json()).secrets.map(s => s.id), ['ntu-portal'])
+    assert.equal((await fetch(`${gw.http}/v1/secrets/ntu-portal`, { method: 'DELETE', headers: auth })).status, 200)
+    assert.equal((await fetch(`${gw.http}/v1/secrets/ntu-portal`, { method: 'DELETE', headers: auth })).status, 404)
+    assert.ok(gw.lines.some(l => l.includes('credential ntu-portal saved')))
+    assert.ok(gw.lines.every(l => !l.includes(MADE_UP)))
+
+    const ws = new WebSocket(gw.clientWs.replace('/v1/client', '/v1/browser'), { headers: auth })
+    const first = await new Promise((resolve, reject) => {
+      ws.once('message', data => resolve(JSON.parse(data.toString())))
+      ws.once('error', reject)
+    })
+    assert.deepEqual(first, { event: 'frame', mime: 'image/jpeg', data: 'AAAA', url: 'https://example.com/' })
+    ws.close()
+  } finally {
+    await gw.stop()
+    bd.close()
+  }
+})
+
+test('a credential card: the agent waits, the device answers with the login, the agent gets only the handle', async () => {
+  const bd = await fakeBrowserd()
+  const gw = await startGateway({ browserAdminSocket: bd.path })
+  try {
+    const { token } = await pair(gw)
+    const auth = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
+    const client = await connectClient(gw, token)
+    const ask = (body, signal) =>
+      fetch(`${gw.agentHttp}/v1/agent/credential-requests`, { method: 'POST', headers: { authorization: `Bearer ${AGENT_TOKEN}` }, body: JSON.stringify(body), signal }).then(r => r.json())
+    const answer = (cardId, body) => fetch(`${gw.http}/v1/cards/${cardId}/credential`, { method: 'POST', headers: auth, body: JSON.stringify(body) })
+
+    // Provided, for this task only.
+    const waiting = ask({ origin: 'https://login.microsoftonline.com/common/oauth2?x=1', name: 'NTU 账号', reason: '登录 NTULearn', toolCallId: 'call-1' })
+    const card = (await client.event('card')).card
+    assert.deepEqual({ ...card, id: undefined, createdAt: undefined }, { id: undefined, createdAt: undefined, kind: 'credential', origin: 'https://login.microsoftonline.com', name: 'NTU 账号', reason: '登录 NTULearn', toolCallId: 'call-1' })
+    const answered = await answer(card.id, { username: 'u1', password: MADE_UP, save: false })
+    assert.equal(answered.status, 200)
+    assert.deepEqual(await answered.json(), { secretId: 'made-1', saved: false })
+    assert.deepEqual(await waiting, { cardId: card.id, status: 'provided', secretId: 'made-1', saved: false })
+    assert.deepEqual(bd.created[0], { input: { name: 'NTU 账号', origins: ['https://login.microsoftonline.com'], username: 'u1', password: MADE_UP }, temporary: true })
+    const closed = await client.event('card_closed')
+    assert.deepEqual(closed.response, { action: 'provided', secretId: 'made-1', saved: false })
+    assert.equal((await answer(card.id, { username: 'u1', password: MADE_UP, save: true })).status, 404)
+
+    // Dismissed on the device; answering it like a question is refused.
+    const dismissed = ask({ origin: 'https://example.com' })
+    const second = (await client.event('card')).card
+    client.send({ type: 'card_response', cardId: second.id, response: { action: 'answer', answers: [] } })
+    assert.equal((await client.next(f => f.type === 'error')).code, 'bad_response')
+    client.send({ type: 'card_response', cardId: second.id, response: { action: 'cancel' } })
+    assert.deepEqual(await dismissed, { cardId: second.id, status: 'cancelled' })
+
+    // The agent stops waiting: the card closes as withdrawn.
+    const stop = new AbortController()
+    const withdrawn = ask({ origin: 'https://example.com' }, stop.signal).catch(() => 'aborted')
+    const third = (await client.event('card')).card
+    stop.abort()
+    assert.equal(await withdrawn, 'aborted')
+    assert.equal((await client.event('card_closed', e => e.cardId === third.id)).reason, 'canceled')
+    assert.equal((await answer(third.id, { username: 'u1', password: MADE_UP, save: true })).status, 404)
+
+    // Bad requests.
+    assert.equal((await fetch(`${gw.agentHttp}/v1/agent/credential-requests`, { method: 'POST', headers: { authorization: `Bearer ${AGENT_TOKEN}` }, body: JSON.stringify({ origin: 'http://example.com' }) })).status, 400)
+    assert.equal((await fetch(`${gw.agentHttp}/v1/agent/credential-requests`, { method: 'POST', body: '{}' })).status, 401)
+
+    // A new credential from the settings: browserd picks the handle.
+    const added = await fetch(`${gw.http}/v1/secrets`, { method: 'POST', headers: auth, body: JSON.stringify({ name: 'Example', origins: ['https://example.com'], password: MADE_UP, policy: 'ask' }) })
+    assert.equal(added.status, 200)
+    assert.equal((await added.json()).policy, 'ask')
+    assert.equal(bd.created.at(-1).temporary, undefined)
+    assert.equal((await fetch(`${gw.http}/v1/secrets`, { method: 'POST', headers: auth, body: JSON.stringify({ origins: ['https://example.com'], password: 'x', policy: 'never' }) })).status, 400)
+
+    const log = JSON.stringify(gw.store.recentEvents(100)) + gw.lines.join('\n')
+    assert.ok(!log.includes(MADE_UP))
+    client.close()
+  } finally {
+    await gw.stop()
+    bd.close()
+  }
+})
+
+test('credential cards end when the runtime restarts', async () => {
+  const bd = await fakeBrowserd()
+  const gw = await startGateway({ browserAdminSocket: bd.path })
+  try {
+    const { token } = await pair(gw)
+    const client = await connectClient(gw, token)
+    const waiting = fetch(`${gw.agentHttp}/v1/agent/credential-requests`, { method: 'POST', headers: { authorization: `Bearer ${AGENT_TOKEN}` }, body: JSON.stringify({ origin: 'https://example.com' }) }).then(r => r.json())
+    const card = (await client.event('card')).card
+    gw.gateway.conversation['forgetRuntime']()
+    assert.deepEqual(await waiting, { cardId: card.id, status: 'aborted' })
+    assert.equal((await client.event('card_closed')).reason, 'aborted')
+    client.close()
+  } finally {
+    await gw.stop()
+    bd.close()
+  }
+})

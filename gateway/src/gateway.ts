@@ -7,6 +7,8 @@
 //                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
 //                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
 //                             GET /v1/papers · GET /v1/papers/:id/pdf · GET /v1/papers/documents/:kind/:name
+//                             GET/POST /v1/secrets · PUT/DELETE /v1/secrets/:id · POST /v1/cards/:id/credential
+//                             WS /v1/browser (home mode, with browserd)
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
@@ -14,6 +16,7 @@
 //                             GET/POST /v1/agent/reminders · PATCH/DELETE /v1/agent/reminders/:id
 //                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
 //                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
+//                             POST /v1/agent/credential-requests (answers once the user has)
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -29,6 +32,7 @@ import {
   PAPER_ID,
   PAPER_PDF_LIMIT,
   PROTOCOL_VERSION,
+  SECRET_ID,
   WS_AUTH_PREFIX,
   WS_SUBPROTOCOL,
   parseClientMessage,
@@ -50,8 +54,15 @@ import {
   type RemindersResponse,
   type ServerMessage,
   type UploadAttachmentResponse,
+  type CredentialAnswer,
+  type CredentialAnswerResponse,
+  type SecretInfo,
+  type SecretInput,
+  type SecretsResponse,
+  SECRET_POLICIES,
 } from '@circle/protocol'
 import { AgentCloseCodes } from './agent-link.js'
+import { BrowserdAdmin, BrowserdError } from './browser.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
 import { Conversation, type ClientPeer } from './conversation.js'
 import { ReminderNotFound, Reminders } from './reminders.js'
@@ -79,6 +90,11 @@ export interface GatewayOptions {
    */
   publicUrl?: string
   keepaliveMs?: number
+  /**
+   * browserd's admin socket (home mode in the agent container): turns on the "secrets" and
+   * "browser" features, i.e. /v1/secrets and the live view at WS /v1/browser.
+   */
+  browserAdminSocket?: string
   log?: (line: string) => void
 }
 
@@ -99,6 +115,7 @@ export class Gateway {
   private readonly clientWss: WebSocketServer
   private readonly agentWss: WebSocketServer
   private pairFailures: number[] = []
+  private readonly browserd: BrowserdAdmin | undefined
 
   constructor(private readonly options: GatewayOptions) {
     this.store = options.store
@@ -126,6 +143,7 @@ export class Gateway {
       handleProtocols: protocols => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
     })
     this.agentWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 })
+    this.browserd = options.browserAdminSocket ? new BrowserdAdmin(options.browserAdminSocket) : undefined
   }
 
   /** Starts both entry points; resolves with their base URLs. */
@@ -191,7 +209,42 @@ export class Gateway {
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
     if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
     if (route.startsWith(`${req.method} /v1/agent/papers/`)) return this.onAgentPapers(req, res, route)
+    if (route.startsWith(`${req.method} /v1/agent/credential-requests`)) return this.onCredentialRequest(req, res, route)
     json(res, 404, { error: 'not found' })
+  }
+
+  /**
+   * A tool in the agent asks the user for a site login (feature "secrets"). Opens a credential card
+   * and answers when it ends: the moment the user submits or dismisses it, however long that takes.
+   * Closing the request withdraws the card. The answer carries a handle for browser_fill_secret,
+   * never the login.
+   */
+  private async onCredentialRequest(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    if (!this.browserd) return json(res, 404, { error: 'not_found', message: 'this server has no credential store' })
+    if (route !== 'POST /v1/agent/credential-requests') return json(res, 404, { error: 'not found' })
+    let body: Record<string, unknown>
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>
+    } catch {
+      return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+    }
+    const origin = siteOrigin(body.origin)
+    if (!origin) return json(res, 400, { error: 'invalid', message: 'origin must be an https URL, e.g. https://login.example.com' })
+    const text = (value: unknown, max: number) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined)
+    const name = text(body.name, 100)
+    const reason = text(body.reason, 500)
+    const toolCallId = text(body.toolCallId, 200)
+    const gone = new AbortController()
+    res.on('close', () => {
+      if (!res.writableFinished) gone.abort()
+    })
+    const { cardId, outcome } = this.conversation.requestCredential(
+      { origin, ...(name ? { name } : {}), ...(reason ? { reason } : {}), ...(toolCallId ? { toolCallId } : {}) },
+      gone.signal,
+    )
+    this.log(`credential requested for ${origin} (${cardId})`)
+    const result = await outcome
+    if (!res.destroyed) json(res, 200, { cardId, ...result })
   }
 
   /** The agent mirrors its paper library here (see @circle/protocol, Papers). Every change tells devices to refetch. */
@@ -261,11 +314,25 @@ export class Gateway {
   // ------------------------------------------------------------------ client entry
 
   private onClientUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
-    if (pathOf(req) !== '/v1/client') return reject(socket, 404, 'Not Found')
+    const path = pathOf(req)
+    if (path !== '/v1/client' && !(path === '/v1/browser' && this.browserd)) return reject(socket, 404, 'Not Found')
     const token = bearer(req) ?? subprotocolToken(req)
     const deviceId = token ? this.store.authenticateDevice(token) : undefined
     if (!deviceId) return reject(socket, 401, 'Unauthorized')
+    if (path === '/v1/browser') return this.clientWss.handleUpgrade(req, socket, head, ws => this.onBrowserView(ws))
     this.clientWss.handleUpgrade(req, socket, head, ws => this.onClientConnection(ws, deviceId))
+  }
+
+  /** WS /v1/browser: the agent's browser, live, for as long as the device watches. */
+  private onBrowserView(ws: WebSocket): void {
+    const stop = this.browserd!.subscribe(
+      event => {
+        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event))
+      },
+      () => ws.close(1011, 'browserd went away'),
+    )
+    ws.on('close', stop)
+    ws.on('error', () => {})
   }
 
   private onClientConnection(ws: WebSocket, deviceId: string): void {
@@ -326,7 +393,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'settings', 'papers'],
+        features: ['reminders', 'settings', 'papers', ...(this.browserd ? (['secrets', 'browser'] as const) : [])],
       }
       return json(res, 200, info)
     }
@@ -377,6 +444,9 @@ export class Gateway {
         return { ok: true }
       })
     }
+    if (route.startsWith(`${req.method} /v1/secrets`)) return this.onSecrets(req, res, route, deviceId)
+    const credentialAnswer = /^POST \/v1\/cards\/(card_[\w-]+)\/credential$/.exec(route)
+    if (credentialAnswer) return this.onCredentialAnswer(req, res, credentialAnswer[1]!, deviceId)
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
     if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
     if (route === 'GET /v1/papers') {
@@ -404,6 +474,92 @@ export class Gateway {
       return json(res, 200, body)
     }
     json(res, 404, { error: 'not found' })
+  }
+
+  /** Site credentials: handed to browserd, never stored or logged here; only their metadata comes back. */
+  private async onSecrets(req: IncomingMessage, res: ServerResponse, route: string, deviceId: string): Promise<void> {
+    const browserd = this.browserd
+    if (!browserd) return json(res, 404, { error: 'not_found', message: 'this server has no credential store' })
+    try {
+      if (route === 'GET /v1/secrets') return json(res, 200, await browserd.call<SecretsResponse>('secrets.list'))
+      if (route === 'POST /v1/secrets') {
+        let input: SecretInput
+        try {
+          input = JSON.parse(await readBody(req)) as SecretInput
+        } catch {
+          return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+        }
+        if (input.policy !== undefined && !SECRET_POLICIES.includes(input.policy)) return json(res, 400, { error: 'invalid', message: 'policy is "auto" or "ask"' })
+        const { secret } = await browserd.call<{ secret: SecretInfo }>('secrets.create', { input })
+        this.log(`credential ${secret.id} added by ${deviceId}`)
+        return json(res, 200, secret)
+      }
+      const one = /^(PUT|DELETE) \/v1\/secrets\/([^/]+)$/.exec(route)
+      const id = one ? safeDecode(one[2]!) : undefined
+      if (!one || !id || !SECRET_ID.test(id)) return json(res, 404, { error: 'not_found' })
+      if (one[1] === 'DELETE') {
+        const { deleted } = await browserd.call<{ deleted: boolean }>('secrets.delete', { id })
+        if (!deleted) return json(res, 404, { error: 'not_found', message: 'no such credential' })
+        this.log(`credential ${id} deleted by ${deviceId}`)
+        return json(res, 200, { ok: true })
+      }
+      let input: SecretInput
+      try {
+        input = JSON.parse(await readBody(req)) as SecretInput
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      const { secret } = await browserd.call<{ secret: SecretInfo }>('secrets.set', { id, input })
+      this.log(`credential ${id} saved by ${deviceId}`)
+      return json(res, 200, secret)
+    } catch (error) {
+      if (!(error instanceof BrowserdError)) throw error
+      if (error.code.startsWith('secret_')) return json(res, 400, { error: 'invalid', message: error.message })
+      return json(res, 503, { error: 'unavailable', message: error.message })
+    }
+  }
+
+  /**
+   * A device answers a credential card with the login the agent asked for. It goes straight to
+   * browserd (saved, or for this task only); the card closes with the handle, which is all the
+   * agent gets.
+   */
+  private async onCredentialAnswer(req: IncomingMessage, res: ServerResponse, cardId: string, deviceId: string): Promise<void> {
+    const browserd = this.browserd
+    if (!browserd) return json(res, 404, { error: 'not_found', message: 'this server has no credential store' })
+    let answer: CredentialAnswer
+    try {
+      answer = JSON.parse(await readBody(req)) as CredentialAnswer
+    } catch {
+      return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+    }
+    if (typeof answer?.password !== 'string' || !answer.password) return json(res, 400, { error: 'invalid', message: 'a password is required' })
+    if (typeof answer.username !== 'string') return json(res, 400, { error: 'invalid', message: 'username must be a string' })
+    if (answer.policy !== undefined && !SECRET_POLICIES.includes(answer.policy)) return json(res, 400, { error: 'invalid', message: 'policy is "auto" or "ask"' })
+    const card = this.conversation.beginCredentialAnswer(cardId)
+    if (!card) return json(res, 404, { error: 'unknown_card', message: 'this card is no longer waiting for a login' })
+    const save = answer.save !== false
+    let result: CredentialAnswerResponse | undefined
+    try {
+      const input: SecretInput = {
+        name: typeof answer.name === 'string' && answer.name.trim() ? answer.name.trim() : (card.name ?? new URL(card.origin).hostname),
+        origins: Array.isArray(answer.origins) && answer.origins.length > 0 ? answer.origins : [card.origin],
+        username: answer.username,
+        password: answer.password,
+        ...(typeof answer.totpSeed === 'string' && answer.totpSeed.trim() ? { totpSeed: answer.totpSeed } : {}),
+        ...(answer.policy ? { policy: answer.policy } : {}),
+      }
+      const { secret } = await browserd.call<{ secret: SecretInfo }>('secrets.create', { input, temporary: !save })
+      result = { secretId: secret.id, saved: save }
+      this.log(`credential ${secret.id} provided for ${card.origin} by ${deviceId}${save ? '' : ' (this task only)'}`)
+      return json(res, 200, result)
+    } catch (error) {
+      if (!(error instanceof BrowserdError)) throw error
+      if (error.code.startsWith('secret_')) return json(res, 400, { error: 'invalid', message: error.message })
+      return json(res, 503, { error: 'unavailable', message: error.message })
+    } finally {
+      this.conversation.endCredentialAnswer(cardId, result, deviceId)
+    }
   }
 
   /** Model settings, provider keys (relayed to the agent, never stored or logged here) and the model list. */
@@ -681,6 +837,21 @@ async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
 }
 
 /** decodeURIComponent that answers undefined for malformed escapes. */
+/** The origin of an https URL (plain http only for this machine), or undefined. */
+function siteOrigin(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  let url: URL
+  try {
+    url = new URL(value.trim())
+  } catch {
+    return undefined
+  }
+  const local = ['localhost', '127.0.0.1'].includes(url.hostname)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) return undefined
+  if (!url.hostname.includes('.') && !local) return undefined
+  return url.origin
+}
+
 function safeDecode(text: string): string | undefined {
   try {
     return decodeURIComponent(text)

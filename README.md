@@ -26,6 +26,7 @@ Circle 的网关：客户端和每个用户的 agent 容器之间的中间层。
 | 路径 | 内容 |
 |---|---|
 | `protocol/` | `@circle/protocol`：客户端协议 v1 的类型和解析函数，网关和客户端共用（由早先的 `protocol-draft` 演变而来） |
+| `e2e/` | `@circle/e2e`：设备和 agent 之间的端到端加密（身份密钥、配对码、Noise IK 会话），agent-host 和客户端共用；网关只转发密文。见 [e2e/README.md](e2e/README.md) 和 circle-docs/e2e-relay.md（方案 B，进行中） |
 | `gateway/src/gateway.ts` | 两个 HTTP/WebSocket 入口、HTTP API、鉴权 |
 | `gateway/src/conversation.ts` | 一个用户的对话：agent 初始化与恢复、卡片、发件箱、向各设备广播 |
 | `gateway/src/agent-link.ts` | agent 连接上的 JSON-RPC 客户端 |
@@ -158,6 +159,25 @@ CIRCLE_CHAT_CONFIG=/tmp/circle-chat-2.json pnpm chat
 ```
 
 在交互模式里 `/stop` 打断 agent，`/quit` 退出。
+
+### 方案 B：端到端加密（试用，分支 `feat/e2e-relay`）
+
+中继 + 一个自带 home 服务器的 agent 容器，设备和 agent 之间端到端加密，中继只转发密文（设计见 circle-docs/e2e-relay.md）。`circle-chat` 和桌面端都能用；桌面端在欢迎页选“端到端加密”，粘贴配对码。
+
+```bash
+(cd ../circle-agent && docker build --build-context circle-plugins=../circle-plugins --build-context circle-gateway=../circle-gateway -t circle-agent:e2e .)
+docker compose -f compose.e2e.yaml up -d --build
+docker compose -f compose.e2e.yaml logs agent | grep -A1 'Pair one'   # 第一次的配对码和 agent 指纹
+pnpm build && pnpm chat pair 'circle://pair?…'                        # 配对，核对打印的指纹
+pnpm chat                                                              # 之后照常聊天
+pnpm chat pairing-code                                                 # 给另一台设备生成配对码
+```
+
+- 想沿用 v1 agent 的数据（模型 key、dsh 会话），先 `docker compose stop agent`，再加上 `CIRCLE_AGENT_DATA_VOLUME=circle_agent-data CIRCLE_AGENT_WORKSPACE_VOLUME=circle_agent-workspace` 启动。两个运行时不能同时用同一个卷。
+- 不用 Docker 的快速试法：`node gateway/test/stack.mjs` 在一个进程里起中继、home（假 agent）和端点，并打印配对码。
+- 保存的网站登录用 `agent-keys` 卷里的密钥加密（`CIRCLE_AGENT_KEYS_VOLUME` 可改名）。丢了它登录要重新填，备份时不要和 `agent-data` 放在一起。
+- 改了 circle-agent 的 Dockerfile 或入口脚本后，用 `../circle-agent/scripts/check-isolation.sh <容器名>` 检查隔离。
+- 还没做：Gmail 授权（OAuth 回调到不了 home）、推送。
 
 ### 3. 连接 Gmail（可选）
 
