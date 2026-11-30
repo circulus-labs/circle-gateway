@@ -16,12 +16,12 @@ Circle 的网关。设备和 agent 之间端到端加密：网关只做**中继*
 ### 1. 准备
 
 - Docker（要有 compose 和 buildx 的命名构建上下文，Docker Desktop 自带）
-- 三个仓库放在同一个目录下，都用 **`dev`** 分支（`main` 还没有端到端加密）：
+- 三个仓库放在同一个目录下，用同一个分支：`main` 是发布过的版本，要开发中的就都切到 `dev`
 
 ```bash
-git clone -b dev https://github.com/circulus-labs/circle-gateway.git
-git clone -b dev https://github.com/circulus-labs/circle-agent.git
-git clone -b dev https://github.com/circulus-labs/circle-plugins.git
+git clone https://github.com/circulus-labs/circle-gateway.git
+git clone https://github.com/circulus-labs/circle-agent.git
+git clone https://github.com/circulus-labs/circle-plugins.git
 ```
 
 ### 2. 第一次启动
@@ -140,7 +140,7 @@ pnpm chat pairing-code              # 给另一台设备生成配对码
 
 ### 排错
 
-- **桌面端一直连不上，但 agent 日志正常**：退出再打开桌面端。重启中继后见过旧连接断了而桌面端没发现（2026-11-30，原因还没查）。
+- **桌面端显示已连接，但消息发不出去**：`0.1.0-beta.1` 之前的桌面端发现不了已经断掉的连接，退出再打开，或者更新。之后的版本最多 75 秒左右会自己重连。
 - **日志里没有配对码**：只在一台设备都没配对时打印。用已配对的设备生成；都丢了的话，在 `compose.e2e.yaml` 的 agent 环境变量里加 `CIRCLE_PAIRING: always`，`up -d` 后每次启动都会打印，用完去掉。
 - **对话、key 全不见了**：先别重新配置，多半是漏了 `.env` 里的卷名，挂上了空的卷。按「数据和备份」里的办法看挂的是哪个卷、换回来。
 - **`entrypoint: … was not made by this container`**：数据卷里的目录不是 `circle` 用户建的，已经挪到 `*.untrusted-<时间>`，没有使用。以前用 `--user node` 跑过会这样；否则要当心是不是被动过手脚。
