@@ -2,16 +2,8 @@
 # agent container that runs its own home server and dials out to the relay. Everything between a
 # device and the agent is end-to-end encrypted; the relay forwards ciphertext.
 #
-#   (cd ../circle-agent && docker build --build-context circle-plugins=../circle-plugins \
-#      --build-context circle-gateway=../circle-gateway -t circle-agent:e2e .)   # agent image with the home server
-#   docker compose -f compose.e2e.yaml up -d --build
-#   docker compose -f compose.e2e.yaml logs agent | grep -A1 'Pair one'   # the first pairing code
-#   pnpm build && pnpm chat pair 'circle://pair?…'      # then: pnpm chat
-#
-# Provider keys: set them from a paired device's settings, or put a config.json (see
-# config.example.json) at ./config/e2e/config.json before the first start.
-# CIRCLE_AGENT_DATA_VOLUME / CIRCLE_AGENT_WORKSPACE_VOLUME reuse existing agent volumes (stop the
-# other stack's agent first: two runtimes must not share them).
+# How to build, start, pair, update and back up: README.md, 部署和运行. Settings: .env (.env.example).
+# Plain `docker compose up` in this directory starts v1 (compose.yaml), not this.
 name: circle-e2e
 
 services:
