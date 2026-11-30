@@ -3,6 +3,8 @@
 //   client entry (public)     GET /v1/info · POST /v1/pair · GET/DELETE /v1/devices · GET /v1/history
 //                             GET /v1/connectors · POST /v1/connectors/:id/connect · DELETE /v1/connectors/:id
 //                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
+//                             GET /v1/plugins · PUT /v1/plugins/:id (on / off) · PUT /v1/plugins/:id/tools/:tool
+//                             PUT/DELETE /v1/plugins/:id/keys/:name (relayed to the agent's credential store)
 //                             POST /v1/attachments · GET /v1/attachments/:id
 //                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
 //                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
@@ -13,6 +15,7 @@
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
 //                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
+//                             GET /v1/agent/plugins
 //                             GET/POST /v1/agent/reminders · PATCH/DELETE /v1/agent/reminders/:id
 //                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
 //                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
@@ -47,6 +50,8 @@ import {
   type HistoryResponse,
   type ConnectResponse,
   type ToolPolicyRequest,
+  type PluginEnabledRequest,
+  type PluginsResponse,
   type ConnectorsResponse,
   type InfoResponse,
   type PairResponse,
@@ -65,6 +70,7 @@ import { AgentCloseCodes } from './agent-link.js'
 import { BrowserdAdmin, BrowserdError } from './browser.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
 import { Conversation, type ClientPeer } from './conversation.js'
+import { PluginError, Plugins } from './plugins.js'
 import { ReminderNotFound, Reminders } from './reminders.js'
 import { ModelSettingsStore, SettingsError } from './settings.js'
 import { hashSecret, Store } from './store.js'
@@ -105,6 +111,7 @@ const PAIR_FAILURE_WINDOW_MS = 10 * 60_000
 export class Gateway {
   readonly conversation: Conversation
   readonly connectors: Connectors
+  readonly plugins: Plugins
   readonly reminders: Reminders
   readonly settings: ModelSettingsStore
   private readonly store: Store
@@ -122,6 +129,7 @@ export class Gateway {
     this.log = options.log ?? (() => {})
     this.agentTokenHash = Buffer.from(hashSecret(options.agentToken), 'hex')
     this.connectors = options.connectors ?? new Connectors({ store: options.store, key: randomBytes(32), log: this.log })
+    this.plugins = new Plugins(options.store, this.log)
     this.settings = new ModelSettingsStore(options.store, options.model)
     this.conversation = new Conversation({
       store: options.store,
@@ -205,6 +213,7 @@ export class Gateway {
     if (!route.includes(' /v1/agent/')) return json(res, 404, { error: 'not found' })
     if (!this.isAgent(req)) return json(res, 401, { error: 'unauthorized' })
     if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
+    if (route === 'GET /v1/agent/plugins') return json(res, 200, { plugins: this.plugins.forAgent() })
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
     if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
@@ -311,6 +320,45 @@ export class Gateway {
     }
   }
 
+  /** A plugin's key: checked against the catalog, then relayed like a model key (never kept here). */
+  private async onPluginKey(req: IncomingMessage, res: ServerResponse, deviceId: string, method: 'PUT' | 'DELETE', id: string, name: string): Promise<void> {
+    try {
+      this.plugins.checkKey(id, name)
+    } catch (error) {
+      if (!(error instanceof PluginError)) throw error
+      return json(res, 404, { error: error.code, message: error.message })
+    }
+    let value: string | undefined
+    if (method === 'PUT') {
+      let body: Partial<CredentialRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<CredentialRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      if (typeof body?.value !== 'string' || body.value.trim() === '') return json(res, 400, { error: 'invalid', message: 'value must be a non-empty string' })
+      value = body.value.trim()
+    }
+    try {
+      await this.conversation.setCredential(name, value)
+    } catch (error) {
+      if (!(error instanceof SettingsError)) throw error
+      return json(res, error.status, { error: error.code, message: error.message })
+    }
+    this.log(`device ${deviceId} ${value === undefined ? 'removed' : 'set'} the key ${name} for plugin ${id}`)
+    const keys = await this.conversation.credentialStatus(this.plugins.keyNames())
+    return json(res, 200, this.plugins.get(id, keys))
+  }
+
+  private pluginCall(res: ServerResponse, run: () => unknown): void {
+    try {
+      json(res, 200, run())
+    } catch (error) {
+      if (!(error instanceof PluginError)) throw error
+      json(res, error.code === 'unknown' ? 404 : 400, { error: error.code, message: error.message })
+    }
+  }
+
   // ------------------------------------------------------------------ client entry
 
   private onClientUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -393,7 +441,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'settings', 'papers', ...(this.browserd ? (['secrets', 'browser'] as const) : [])],
+        features: ['reminders', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : [])],
       }
       return json(res, 200, info)
     }
@@ -443,6 +491,27 @@ export class Gateway {
         if (!(await this.connectors.disconnect(disconnect[1]!))) throw new ConnectorError('not_connected', `${disconnect[1]} is not connected`)
         return { ok: true }
       })
+    }
+    if (route === 'GET /v1/plugins') {
+      const body: PluginsResponse = { plugins: this.plugins.list(await this.conversation.credentialStatus(this.plugins.keyNames())) }
+      return json(res, 200, body)
+    }
+    const pluginKey = /^(PUT|DELETE) \/v1\/plugins\/([\w-]+)\/keys\/([\w-]+)$/.exec(route)
+    if (pluginKey) return this.onPluginKey(req, res, deviceId, pluginKey[1] as 'PUT' | 'DELETE', pluginKey[2]!, pluginKey[3]!)
+    const pluginTool = /^PUT \/v1\/plugins\/([\w-]+)\/tools\/([\w-]+)$/.exec(route)
+    const pluginSwitch = /^PUT \/v1\/plugins\/([\w-]+)$/.exec(route)
+    if (pluginTool || pluginSwitch) {
+      let body: Partial<ToolPolicyRequest & PluginEnabledRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<ToolPolicyRequest & PluginEnabledRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      // The answer replaces the client's copy of the plugin, so it carries the key states too.
+      const keys = await this.conversation.credentialStatus(this.plugins.keyNames())
+      return this.pluginCall(res, () =>
+        pluginTool ? this.plugins.setPolicy(pluginTool[1]!, pluginTool[2]!, body?.policy, keys) : this.plugins.setEnabled(pluginSwitch![1]!, body?.enabled, keys),
+      )
     }
     if (route.startsWith(`${req.method} /v1/secrets`)) return this.onSecrets(req, res, route, deviceId)
     const credentialAnswer = /^POST \/v1\/cards\/(card_[\w-]+)\/credential$/.exec(route)
