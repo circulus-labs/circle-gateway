@@ -22,7 +22,7 @@
 // the agent container as the agent's home server, bound to loopback, and devices reach it only
 // through the relay, end-to-end encrypted:
 //   CIRCLE_RELAY_URL                       the relay's agent entry, e.g. ws://relay:8090/v2/agent
-//   CIRCLE_RELAY_TOKEN / CIRCLE_RELAY_TOKEN_FILE   this agent's credential at the relay
+//   CIRCLE_RELAY_TOKEN / CIRCLE_RELAY_TOKEN_FILE   this agent's credential at the relay; without one the agent proves a key of its own (open relays)
 //   CIRCLE_RELAY_PUBLIC_URL                the relay as devices reach it (default: from CIRCLE_RELAY_URL)
 //   CIRCLE_E2E_DIR (<data>/e2e)            the agent's identity key and paired devices
 //   CIRCLE_PAIRING=always                  print a pairing code on every start, not only before the first device
@@ -110,14 +110,14 @@ if (relayUrl) {
     log('warning: home mode with a client entry that is not loopback; devices should only come in through the relay')
   }
   const relayToken = env.CIRCLE_RELAY_TOKEN || (env.CIRCLE_RELAY_TOKEN_FILE ? await waitForFile(env.CIRCLE_RELAY_TOKEN_FILE) : '')
-  if (!relayToken) {
-    console.error('[gateway] home mode needs CIRCLE_RELAY_TOKEN or CIRCLE_RELAY_TOKEN_FILE')
+  if (!relayToken && (env.CIRCLE_RELAY_TOKEN || env.CIRCLE_RELAY_TOKEN_FILE)) {
+    console.error('[gateway] CIRCLE_RELAY_TOKEN_FILE stayed empty; unset it to use a relay without an account')
     process.exit(1)
   }
   const publicUrl = env.CIRCLE_RELAY_PUBLIC_URL?.trim() || new URL(relayUrl.replace(/^ws/, 'http')).origin
   endpoint = new Endpoint({
     relayUrl,
-    relayToken,
+    ...(relayToken ? { relayToken } : {}),
     publicUrl,
     dir: env.CIRCLE_E2E_DIR ?? join(dataDir, 'e2e'),
     home: {

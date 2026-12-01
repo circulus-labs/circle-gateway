@@ -18,6 +18,8 @@
 //   RELAY_ADMIN_TOKEN_FILE             file holding it; generated on first start when set and missing
 //   RELAY_JWT_PUBLIC_KEY               Ed25519 public key (PEM or JWK/JWKS JSON) from circle-server, or
 //   RELAY_JWT_PUBLIC_KEY_FILE          file holding it; when set, /v2/pair requires a valid account JWT
+//   RELAY_OPEN                         set to "1" to let in any agent that proves its own key: no account needed
+//   RELAY_TRUST_PROXY                  set to "1" behind a reverse proxy: client addresses from X-Forwarded-For
 //   RELAY_REQUIRE_DEVICE_JWT           set to "1" to also require an account JWT on /v2/device
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -47,7 +49,7 @@ try {
 
 const admin = loadOrCreateToken(env.RELAY_ADMIN_TOKEN, env.RELAY_ADMIN_TOKEN_FILE, 'cadm_', 'admin')
 const jwtPublicKey = env.RELAY_JWT_PUBLIC_KEY?.trim() || (env.RELAY_JWT_PUBLIC_KEY_FILE && existsSync(env.RELAY_JWT_PUBLIC_KEY_FILE) ? readFileSync(env.RELAY_JWT_PUBLIC_KEY_FILE, 'utf8').trim() : undefined)
-const multiTenant = env.RELAY_MULTI_TENANT === '1' || admin !== undefined || jwtPublicKey !== undefined
+const multiTenant = env.RELAY_MULTI_TENANT === '1' || env.RELAY_OPEN === '1' || admin !== undefined || jwtPublicKey !== undefined
 const agentTokens = resolveInitialAgentTokens(multiTenant)
 
 const relay = new Relay({
@@ -58,6 +60,8 @@ const relay = new Relay({
   ...(admin ? { adminToken: admin } : {}),
   ...(jwtPublicKey ? { jwtPublicKey } : {}),
   ...(env.RELAY_REQUIRE_DEVICE_JWT === '1' ? { requireDeviceJwt: true } : {}),
+  ...(env.RELAY_OPEN === '1' ? { open: true } : {}),
+  ...(env.RELAY_TRUST_PROXY === '1' ? { trustProxy: true } : {}),
   version,
   log,
 })

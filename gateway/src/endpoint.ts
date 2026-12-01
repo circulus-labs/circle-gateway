@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { WebSocket, type RawData } from 'ws'
+import { KEY_AUTH_HEADER, RelayKey } from './relay-key.js'
 import {
   RELAY_MAX_FRAME,
   acceptDeviceHandshake,
@@ -42,8 +43,8 @@ export interface HomeAccess {
 export interface EndpointOptions {
   /** The relay's agent entry, e.g. wss://circle.example.com/v2/agent. */
   relayUrl: string
-  /** This agent's credential at the relay. */
-  relayToken: string
+  /** This agent's credential at the relay; without one it proves its own key (relay-key.ts). */
+  relayToken?: string
   /** The relay's base URL as devices reach it; goes into pairing codes. */
   publicUrl: string
   /** Where the identity key and the device list live. */
@@ -96,6 +97,7 @@ const FORWARDED_RESPONSE_HEADERS = ['content-type', 'content-disposition']
 export class Endpoint {
   private readonly log: (line: string) => void
   private readonly identity: KeyPair
+  private readonly relayKey: RelayKey | undefined
   private devices: DeviceRecord[]
   private readonly sessions = new Map<string, Session>()
   private pairings: PendingPairing[] = []
@@ -109,7 +111,9 @@ export class Endpoint {
     this.log = options.log ?? (() => {})
     mkdirSync(options.dir, { recursive: true, mode: 0o700 })
     this.identity = this.loadIdentity()
+    if (!options.relayToken) this.relayKey = RelayKey.load(join(options.dir, 'relay.key'))
     this.devices = this.loadDevices()
+    this.matchRelayIdentity()
   }
 
   get agentId(): string | undefined {
@@ -159,14 +163,11 @@ export class Endpoint {
 
   private dial(): void {
     if (this.stopped) return
-    const ws = new WebSocket(this.options.relayUrl, { headers: { authorization: `Bearer ${this.options.relayToken}` }, maxPayload: RELAY_MAX_FRAME })
+    const ws = new WebSocket(this.options.relayUrl, { headers: this.relayKey ? { [KEY_AUTH_HEADER]: 'key' } : { authorization: `Bearer ${this.options.relayToken}` }, maxPayload: RELAY_MAX_FRAME })
     this.ws = ws
     ws.on('unexpected-response', (_req, res) => {
       this.log(`relay answered HTTP ${res.statusCode}${res.statusCode === 401 ? ' (wrong agent credential)' : ''}`)
       ws.terminate()
-    })
-    ws.on('open', () => {
-      this.attempt = 0
     })
     ws.on('message', (data, isBinary) => {
       if (this.ws !== ws) return
@@ -179,8 +180,9 @@ export class Endpoint {
       }
       this.control(message)
     })
-    ws.on('close', () => {
+    ws.on('close', (code, reason) => {
       if (this.ws !== ws) return
+      if (code === 4001) this.log(`the relay refused this agent: ${reason.toString() || 'unauthorized'}`)
       this.ws = undefined
       this.endSessions()
       if (this.stopped) return
@@ -194,7 +196,10 @@ export class Endpoint {
   }
 
   private control(message: RelayToAgent): void {
-    if (message.type === 'hello') {
+    if (message.type === 'challenge') {
+      if (this.relayKey && typeof message.nonce === 'string') this.ws?.send(JSON.stringify(this.relayKey.prove(new URL(this.options.relayUrl).host, message.nonce)))
+    } else if (message.type === 'hello') {
+      this.attempt = 0
       const first = this.agentIdValue === undefined
       this.agentIdValue = message.agentId
       if (first) this.log(`connected to the relay as ${message.agentId}; agent fingerprint ${this.fingerprint}`)
@@ -416,6 +421,22 @@ export class Endpoint {
     if (!existsSync(file)) return []
     const value = JSON.parse(readFileSync(file, 'utf8')) as { devices?: DeviceRecord[] }
     return Array.isArray(value.devices) ? value.devices : []
+  }
+
+  /**
+   * Devices reach the agent under its relay id. When that changes (an account's credential before,
+   * its own key now) they cannot come back: drop them, so the list says who really is paired.
+   */
+  private matchRelayIdentity(): void {
+    const file = join(this.options.dir, 'relay-id')
+    const current = this.relayKey?.agentId ?? 'credential'
+    const before = existsSync(file) ? readFileSync(file, 'utf8').trim() : this.devices.length > 0 ? 'credential' : current
+    if (before !== current && this.devices.length > 0) {
+      this.log(`this agent's id at the relay changed; ${this.devices.length} device(s) have to pair again`)
+      this.devices = []
+      this.saveDevices()
+    }
+    if (before !== current || !existsSync(file)) writeAtomic(file, `${current}\n`)
   }
 
   private saveDevices(): void {
