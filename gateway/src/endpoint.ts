@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path'
 import { WebSocket, type RawData } from 'ws'
 import { KEY_AUTH_HEADER, RelayKey } from './relay-key.js'
+import { terminalQr } from './terminal-qr.js'
 import {
   RELAY_MAX_FRAME,
   acceptDeviceHandshake,
@@ -53,6 +54,8 @@ export interface EndpointOptions {
   log?: (line: string) => void
   /** Print a pairing code on every connection to the relay, not only while no device is paired. */
   alwaysAnnouncePairing?: boolean
+  /** Print the announced pairing code as a QR code too (default true). */
+  printQr?: boolean
   /** Lifetime of codes a device asks for (default 10 min); the first-run code lasts 24 h. */
   pairingTtlMs?: number
 }
@@ -207,6 +210,8 @@ export class Endpoint {
         const { code } = this.createPairing(this.devices.length === 0 ? 24 * 3600_000 : undefined)
         this.log(this.devices.length === 0 ? 'no device paired yet. Pair one with this code (one-time):' : 'pairing code (one-time):')
         this.log(code)
+        // A server with no screen: scan this off the terminal with the phone.
+        if (this.options.printQr !== false) console.log(terminalQr(code))
       }
     } else if (message.type === 'open') {
       this.sessions.set(message.conn, { conn: message.conn, relayDevice: message.device, pairing: message.pairing, sockets: new Map(), chain: Promise.resolve() })
