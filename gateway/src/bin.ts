@@ -79,6 +79,8 @@ if (googleFile && existsSync(googleFile)) {
 }
 const connectors = new Connectors({ store, key: loadSecretKey(env.GATEWAY_SECRET_KEY_FILE ?? join(dataDir, 'secret.key')), ...(google ? { google } : {}), log })
 
+// Home mode's end-to-end endpoint, started once the gateway is up.
+let endpoint: Endpoint | undefined
 const gateway = new Gateway({
   store,
   agentToken: agentToken(),
@@ -92,6 +94,17 @@ const gateway = new Gateway({
   connectors,
   ...(env.GATEWAY_PUBLIC_URL ? { publicUrl: env.GATEWAY_PUBLIC_URL } : {}),
   ...(env.CIRCLE_BROWSER_ADMIN_SOCKET ? { browserAdminSocket: env.CIRCLE_BROWSER_ADMIN_SOCKET } : {}),
+  ...(env.CIRCLE_RELAY_URL?.trim()
+    ? {
+        e2e: {
+          createPairing: () => {
+            if (!endpoint) throw new Error('the end-to-end endpoint is not running')
+            return endpoint.createPairing()
+          },
+          forgetDevice: (deviceId: string) => endpoint?.forgetDevice(deviceId),
+        },
+      }
+    : {}),
   log,
 })
 
@@ -100,7 +113,6 @@ const relayUrl = env.CIRCLE_RELAY_URL?.trim() || undefined
 log(`circle-gateway ${version}, ${relayUrl ? 'home mode (devices through the relay, end-to-end encrypted)' : 'single-user mode'}, server ${store.serverId()}, model ${model}`)
 log(`client entry ${urls.client} (WS /v1/client), agent entry ${urls.agent} (WS /v1/agent)`)
 log(google ? `Google connectors on (OAuth client type "${google.type}")` : 'Google connectors off: no GATEWAY_GOOGLE_OAUTH_CLIENT_FILE')
-let endpoint: Endpoint | undefined
 if (relayUrl) {
   if (!/^wss?:\/\//.test(relayUrl)) {
     console.error('[gateway] CIRCLE_RELAY_URL must start with ws:// or wss://')

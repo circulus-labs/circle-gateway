@@ -11,7 +11,7 @@ import { Endpoint } from '../dist/endpoint.js'
 import { Bandwidth, WindowLimit, clientKey } from '../dist/limits.js'
 import { KEY_AUTH_HEADER, RelayKey, agentIdForKey, verifyKeyProof } from '../dist/relay-key.js'
 import { Relay } from '../dist/relay.js'
-import { fakeAgent, startGateway, until } from './helpers.js'
+import { fakeAgent, pair, startGateway, until } from './helpers.js'
 
 const cleanup = []
 after(async () => { for (const f of cleanup.reverse()) await f() })
@@ -74,6 +74,47 @@ test('end to end without any account, on a relay that asks accounts of others', 
   await again.request('DELETE', `/v1/devices/${first.state.deviceId}`)
   await new Promise(r => setTimeout(r, 200))
   await assert.rejects(E2EClient.connect(first.state, { timeoutMs: 2000 }), e => ['unauthorized', 'rejected'].includes(e.code))
+})
+
+test('the Mac next to its agent pairs on loopback, adds a phone, and removes it', async () => {
+  const { url, ws } = shared
+  let endpoint
+  const gw = await startGateway({ e2e: { createPairing: () => endpoint.createPairing(), forgetDevice: id => endpoint.forgetDevice(id) } })
+  const agent = await fakeAgent(gw)
+  const dir = mkdtempSync(join(tmpdir(), 'circle-local-'))
+  endpoint = new Endpoint({ relayUrl: `${ws}/v2/agent`, publicUrl: url, dir, home: { url: gw.http, createSetupCode: () => gw.store.createSetupCode(60_000), deviceActive: t => gw.store.authenticateDevice(t) !== undefined } })
+  cleanup.push(async () => { await endpoint.stop(); agent.ws.close(); await gw.stop(); rmSync(dir, { recursive: true, force: true }) })
+  endpoint.start()
+  await until(() => endpoint.agentId !== undefined)
+
+  // The Mac: a setup code on loopback, no relay involved.
+  const mac = await pair(gw, 'Mac')
+  const info = await (await fetch(`${gw.http}/v1/info`)).json()
+  assert.ok(info.features.includes('e2e-pairing'))
+  assert.equal((await fetch(`${gw.http}/v1/e2e/pairing`, { method: 'POST' })).status, 401)
+  const res = await fetch(`${gw.http}/v1/e2e/pairing`, { method: 'POST', headers: { authorization: `Bearer ${mac.token}` } })
+  assert.equal(res.status, 200)
+  const { code, fingerprint } = await res.json()
+  assert.match(code, /^circle:\/\/pair\?/)
+  assert.equal(fingerprint, endpoint.fingerprint)
+
+  // The phone pairs with it through the relay; the Mac sees it and removes it.
+  const phone = await E2EClient.pair(code, { name: 'phone' })
+  const devices = (await (await fetch(`${gw.http}/v1/devices`, { headers: { authorization: `Bearer ${mac.token}` } })).json()).devices
+  assert.deepEqual(devices.map(d => d.name).sort(), ['Mac', 'phone'])
+  phone.client.close()
+  const removed = await fetch(`${gw.http}/v1/devices/${phone.state.deviceId}`, { method: 'DELETE', headers: { authorization: `Bearer ${mac.token}` } })
+  assert.equal(removed.status, 200)
+  await new Promise(r => setTimeout(r, 200))
+  await assert.rejects(E2EClient.connect(phone.state, { timeoutMs: 2000 }), e => ['unauthorized', 'rejected'].includes(e.code))
+})
+
+test('without an end-to-end endpoint there is no pairing route', async () => {
+  const gw = await startGateway()
+  cleanup.push(() => gw.stop())
+  const mac = await pair(gw, 'Mac')
+  assert.ok(!(await (await fetch(`${gw.http}/v1/info`)).json()).features.includes('e2e-pairing'))
+  assert.equal((await fetch(`${gw.http}/v1/e2e/pairing`, { method: 'POST', headers: { authorization: `Bearer ${mac.token}` } })).status, 404)
 })
 
 test("knowing an agent's id does not let anyone in as it", async () => {

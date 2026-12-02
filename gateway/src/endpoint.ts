@@ -302,6 +302,12 @@ export class Endpoint {
     return (await res.json()) as { deviceId: string; token: string }
   }
 
+  /** A device revoked on the home server (by any device): drop its end-to-end record, if it has one. */
+  forgetDevice(deviceId: string): void {
+    const record = this.devices.find(d => d.deviceId === deviceId)
+    if (record) this.forget(record)
+  }
+
   /** Drops a device: from the list, from the relay, and every session it has. */
   private forget(record: DeviceRecord): void {
     this.devices = this.devices.filter(d => d.key !== record.key)

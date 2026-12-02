@@ -10,6 +10,7 @@
 //                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
 //                             GET /v1/papers · GET /v1/papers/:id/pdf · GET /v1/papers/documents/:kind/:name
 //                             GET/POST /v1/secrets · PUT/DELETE /v1/secrets/:id · POST /v1/cards/:id/credential
+//                             POST /v1/e2e/pairing (home mode: a pairing code for a device that comes through the relay)
 //                             WS /v1/browser (home mode, with browserd)
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
@@ -101,6 +102,14 @@ export interface GatewayOptions {
    * "browser" features, i.e. /v1/secrets and the live view at WS /v1/browser.
    */
   browserAdminSocket?: string
+  /**
+   * Home mode: the end-to-end endpoint. A device on the loopback entry (the Mac app next to its
+   * own agent) asks it for pairing codes, and a device revoked here is dropped there too.
+   */
+  e2e?: {
+    createPairing(): { code: string; fingerprint: string; expiresAt: number }
+    forgetDevice(deviceId: string): void
+  }
   log?: (line: string) => void
 }
 
@@ -441,7 +450,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : [])],
+        features: ['reminders', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
       }
       return json(res, 200, info)
     }
@@ -460,7 +469,12 @@ export class Gateway {
       if (!this.store.revokeDevice(id)) return json(res, 404, { error: 'no such device' })
       this.log(`device ${id} revoked by ${deviceId}`)
       this.conversation.disconnectDevice(id)
+      this.options.e2e?.forgetDevice(id)
       return json(res, 200, { ok: true })
+    }
+    if (route === 'POST /v1/e2e/pairing') {
+      if (!this.options.e2e) return json(res, 404, { error: 'not found' })
+      return json(res, 200, this.options.e2e.createPairing())
     }
     if (route === 'GET /v1/connectors') {
       const body: ConnectorsResponse = { connectors: this.connectors.list() }
