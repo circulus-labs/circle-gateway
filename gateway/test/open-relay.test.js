@@ -79,7 +79,7 @@ test('end to end without any account, on a relay that asks accounts of others', 
 test('the Mac next to its agent pairs on loopback, adds a phone, and removes it', async () => {
   const { url, ws } = shared
   let endpoint
-  const gw = await startGateway({ e2e: { createPairing: () => endpoint.createPairing(), forgetDevice: id => endpoint.forgetDevice(id) } })
+  const gw = await startGateway({ e2e: { createPairing: () => endpoint.createPairing(), forgetDevice: id => endpoint.forgetDevice(id), relay: () => endpoint?.relay } })
   const agent = await fakeAgent(gw)
   const dir = mkdtempSync(join(tmpdir(), 'circle-local-'))
   endpoint = new Endpoint({ relayUrl: `${ws}/v2/agent`, publicUrl: url, dir, home: { url: gw.http, createSetupCode: () => gw.store.createSetupCode(60_000), deviceActive: t => gw.store.authenticateDevice(t) !== undefined } })
@@ -91,6 +91,7 @@ test('the Mac next to its agent pairs on loopback, adds a phone, and removes it'
   const mac = await pair(gw, 'Mac')
   const info = await (await fetch(`${gw.http}/v1/info`)).json()
   assert.ok(info.features.includes('e2e-pairing'))
+  assert.deepEqual(info.relay, { url, connected: true })
   assert.equal((await fetch(`${gw.http}/v1/e2e/pairing`, { method: 'POST' })).status, 401)
   const res = await fetch(`${gw.http}/v1/e2e/pairing`, { method: 'POST', headers: { authorization: `Bearer ${mac.token}` } })
   assert.equal(res.status, 200)

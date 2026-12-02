@@ -138,6 +138,7 @@ const gateway = new Gateway({
             return endpoint.createPairing()
           },
           forgetDevice: (deviceId: string) => endpoint?.forgetDevice(deviceId),
+          relay: () => endpoint?.relay,
         },
       }
     : {}),

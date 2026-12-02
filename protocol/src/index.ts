@@ -309,6 +309,11 @@ export interface InfoResponse {
    * when listed. Absent on older gateways, which means none.
    */
   features?: Feature[]
+  /**
+   * Home mode: the relay other devices reach this agent through, and whether the agent is
+   * connected to it now. For the client on the agent's own machine, which itself uses loopback.
+   */
+  relay?: { url: string; connected: boolean }
 }
 
 /**

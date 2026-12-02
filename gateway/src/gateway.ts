@@ -109,6 +109,8 @@ export interface GatewayOptions {
   e2e?: {
     createPairing(): { code: string; fingerprint: string; expiresAt: number }
     forgetDevice(deviceId: string): void
+    /** The relay devices pair through, for the loopback client to show. */
+    relay?(): { url: string; connected: boolean } | undefined
   }
   log?: (line: string) => void
 }
@@ -452,6 +454,8 @@ export class Gateway {
         pairing: ['setup-code'],
         features: ['reminders', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
       }
+      const relay = this.options.e2e?.relay?.()
+      if (relay) info.relay = relay
       return json(res, 200, info)
     }
     if (route === 'POST /v1/pair') return this.onPair(req, res)
