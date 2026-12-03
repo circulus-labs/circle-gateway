@@ -309,6 +309,11 @@ export interface InfoResponse {
    * when listed. Absent on older gateways, which means none.
    */
   features?: Feature[]
+  /**
+   * Home mode: the relay other devices reach this agent through, and whether the agent is
+   * connected to it now. For the client on the agent's own machine, which itself uses loopback.
+   */
+  relay?: { url: string; connected: boolean }
 }
 
 /**
@@ -317,8 +322,10 @@ export interface InfoResponse {
  * - papers: the paper library the agent keeps (GET /v1/papers …), the 文献 panel
  * - plugins: the agent's Circle plugins, their switches and tool permissions (GET /v1/plugins …),
  *   the 插件 settings pane
+ * - e2e-pairing: home mode, the agent's own Mac on the loopback entry asks for a pairing code for a
+ *   device that comes through the relay (POST /v1/e2e/pairing), the 添加设备 settings section
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'e2e-pairing'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {

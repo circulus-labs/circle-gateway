@@ -1,13 +1,15 @@
 // Plan B end to end: a device pairs through the relay with an agent's endpoint, which plays its
 // tunnelled requests against the home server (this gateway, with the fake agent behind it).
 import assert from 'node:assert/strict'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
-import { E2EClient, decodePairingCode, encodePairingCode, generateIdentity, newPairingSecret } from '@circle/e2e'
+import { E2EClient, RelayClose, decodePairingCode, encodePairingCode, generateIdentity, newPairingSecret } from '@circle/e2e'
 import { Endpoint } from '../dist/endpoint.js'
-import { Relay, agentIdFor } from '../dist/relay.js'
+import { RELAY_JWT_PREFIX, Relay, agentIdFor } from '../dist/relay.js'
+import { newSecret } from '../dist/store.js'
 import { fakeAgent, startGateway, until } from './helpers.js'
 
 const RELAY_TOKEN = 'test-relay-credential'
@@ -194,4 +196,180 @@ test('a stopping relay tells its clients, and takes no new connections meanwhile
   await third.stop()
   assert.ok(Date.now() - start < 3000)
   stuck.terminate()
+})
+
+test('multi-tenant relay provisions, isolates, and revokes multiple agents dynamically', async () => {
+  const adminCredential = newSecret()
+  const logs = []
+  const mtRelay = new Relay({
+    database: ':memory:',
+    host: '127.0.0.1',
+    port: 0,
+    adminToken: adminCredential,
+    version: 'test',
+    keepaliveMs: 0,
+    log: line => logs.push(line),
+  })
+  const mtUrl = await mtRelay.start()
+  const dirA = mkdtempSync(join(tmpdir(), 'circle-mt-a-'))
+  const dirB = mkdtempSync(join(tmpdir(), 'circle-mt-b-'))
+  const gwA = await startGateway()
+  const gwB = await startGateway()
+  const agentA = await fakeAgent(gwA)
+  const agentB = await fakeAgent(gwB)
+  let epA, epB
+
+  try {
+    // Unauthenticated admin calls are refused.
+    assert.equal((await fetch(`${mtUrl}/internal/agents`)).status, 401)
+    const authHeaders = { authorization: `Bearer ${adminCredential}`, 'content-type': 'application/json' }
+
+    const resA = await fetch(`${mtUrl}/internal/agents`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ label: 'tenant-a' }) })
+    const resB = await fetch(`${mtUrl}/internal/agents`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ label: 'tenant-b' }) })
+    assert.equal(resA.status, 201)
+    assert.equal(resB.status, 201)
+    const tenantA = await resA.json()
+    const tenantB = await resB.json()
+    assert.notEqual(tenantA.agentId, tenantB.agentId)
+
+    epA = new Endpoint({
+      relayUrl: mtUrl.replace('http', 'ws') + '/v2/agent',
+      relayToken: tenantA.agentToken,
+      publicUrl: mtUrl,
+      dir: dirA,
+      home: { url: gwA.http, createSetupCode: () => gwA.store.createSetupCode(60_000), deviceActive: t => gwA.store.authenticateDevice(t) !== undefined },
+    })
+    epB = new Endpoint({
+      relayUrl: mtUrl.replace('http', 'ws') + '/v2/agent',
+      relayToken: tenantB.agentToken,
+      publicUrl: mtUrl,
+      dir: dirB,
+      home: { url: gwB.http, createSetupCode: () => gwB.store.createSetupCode(60_000), deviceActive: t => gwB.store.authenticateDevice(t) !== undefined },
+    })
+    epA.start()
+    epB.start()
+    await until(() => epA.agentId === tenantA.agentId && epB.agentId === tenantB.agentId)
+
+    const pairA = await E2EClient.pair(epA.createPairing().code, { name: 'device-a' })
+    const pairB = await E2EClient.pair(epB.createPairing().code, { name: 'device-b' })
+    const connA = await clientSocket(pairA.client)
+    const connB = await clientSocket(pairB.client)
+
+    connA.send({ type: 'user_message', id: 'ma1', text: 'from tenant A' })
+    connB.send({ type: 'user_message', id: 'mb1', text: 'from tenant B' })
+    await connA.next(f => f.type === 'event' && f.event.kind === 'assistant_message' && f.event.text === 'echo: from tenant A')
+    await connB.next(f => f.type === 'event' && f.event.kind === 'assistant_message' && f.event.text === 'echo: from tenant B')
+    assert.deepEqual(agentA.state.queries, ['from tenant A'])
+    assert.deepEqual(agentB.state.queries, ['from tenant B'])
+
+    // Cross-tenant device credential misuse is rejected.
+    await assert.rejects(E2EClient.connect({ ...pairA.state, agentId: tenantB.agentId }, { timeoutMs: 2000 }))
+
+    // Listing agents shows online state and device counts, never tokens.
+    const listed = await (await fetch(`${mtUrl}/internal/agents`, { headers: authHeaders })).json()
+    assert.equal(listed.agents.length, 2)
+    assert.ok(listed.agents.every(a => a.online && a.activeDevices === 1 && !('agentToken' in a)))
+    const single = await (await fetch(`${mtUrl}/internal/agents/${tenantA.agentId}`, { headers: authHeaders })).json()
+    assert.equal(single.agentId, tenantA.agentId)
+    assert.equal(single.online, true)
+    assert.ok(logs.every(l => !l.includes(tenantA.agentToken) && !l.includes(tenantB.agentToken) && !l.includes(adminCredential)))
+
+    // Revoking tenant B cuts off B immediately while tenant A keeps working.
+    const closedB = new Promise(resolve => (pairB.client.onclose = resolve))
+    const delB = await fetch(`${mtUrl}/internal/agents/${tenantB.agentId}`, { method: 'DELETE', headers: authHeaders })
+    assert.equal(delB.status, 200)
+    assert.equal((await closedB).code, RelayClose.revoked)
+    await assert.rejects(E2EClient.connect(pairB.state, { timeoutMs: 2000 }))
+
+    connA.send({ type: 'user_message', id: 'ma2', text: 'still alive on A' })
+    await connA.next(f => f.type === 'event' && f.event.kind === 'assistant_message' && f.event.text === 'echo: still alive on A')
+
+    pairA.client.close()
+  } finally {
+    await epA?.stop()
+    await epB?.stop()
+    agentA.ws.close()
+    agentB.ws.close()
+    await gwA.stop()
+    await gwB.stop()
+    await mtRelay.stop()
+    rmSync(dirA, { recursive: true, force: true })
+    rmSync(dirB, { recursive: true, force: true })
+  }
+})
+
+test('circle-server integration: pre-hashed agent registration and Ed25519 account JWT gate on /v2/pair', async () => {
+  const adminCredential = newSecret()
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const jwks = JSON.stringify({ keys: [publicKey.export({ format: 'jwk' })] })
+  const jwtRelay = new Relay({
+    database: ':memory:',
+    host: '127.0.0.1',
+    port: 0,
+    adminToken: adminCredential,
+    jwtPublicKey: jwks,
+    version: 'test',
+    keepaliveMs: 0,
+  })
+  const jwtUrl = await jwtRelay.start()
+  const { WebSocket: Ws } = await import('ws')
+
+  const makeJwt = (agents, expSec = Math.floor(Date.now() / 1000) + 300) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT' })).toString('base64url')
+    const p = Buffer.from(JSON.stringify({ sub: 'usr_1', agents, exp: expSec })).toString('base64url')
+    const s = sign(null, Buffer.from(`${h}.${p}`), privateKey).toString('base64url')
+    return `${h}.${p}.${s}`
+  }
+
+  try {
+    const serverIssuedToken = `crt_${newSecret()}`
+    const tokenHash = createHash('sha256').update(serverIssuedToken).digest('hex')
+    const customAgentId = 'ag_user1_main'
+    const reg = await fetch(`${jwtUrl}/internal/agents`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminCredential}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ agentId: customAgentId, tokenHash, label: 'user-1' }),
+    })
+    assert.equal(reg.status, 201)
+    assert.equal((await reg.json()).agentId, customAgentId)
+
+    // Agent authenticates with the server-issued token whose SHA-256 hash was registered.
+    const agentWs = new Ws(`${jwtUrl.replace('http', 'ws')}/v2/agent`, {
+      headers: { authorization: `Bearer ${serverIssuedToken}` },
+    })
+    const hello = await new Promise(resolve => agentWs.once('message', d => resolve(JSON.parse(d.toString()))))
+    assert.equal(hello.agentId, customAgentId)
+
+    // Pairing without an account JWT is closed with 4001.
+    const noJwtCode = await new Promise(resolve => {
+      const ws = new Ws(`${jwtUrl.replace('http', 'ws')}/v2/pair?agent=${customAgentId}`, ['circle.relay.1'])
+      ws.once('close', code => resolve(code))
+    })
+    assert.equal(noJwtCode, RelayClose.unauthorized)
+
+    // Pairing with a JWT for a different agent is also refused with 4001.
+    const wrongAgentCode = await new Promise(resolve => {
+      const ws = new Ws(`${jwtUrl.replace('http', 'ws')}/v2/pair?agent=${customAgentId}`, [
+        'circle.relay.1',
+        `${RELAY_JWT_PREFIX}${makeJwt(['ag_other'])}`,
+      ])
+      ws.once('close', code => resolve(code))
+    })
+    assert.equal(wrongAgentCode, RelayClose.unauthorized)
+
+    // Pairing with a valid account JWT owning customAgentId succeeds and sees the online agent.
+    const validJwtState = await new Promise(resolve => {
+      const ws = new Ws(`${jwtUrl.replace('http', 'ws')}/v2/pair?agent=${customAgentId}`, [
+        'circle.relay.1',
+        `${RELAY_JWT_PREFIX}${makeJwt([customAgentId])}`,
+      ])
+      ws.once('message', d => resolve(JSON.parse(d.toString())))
+    })
+    assert.equal(validJwtState.type, 'agent')
+    assert.equal(validJwtState.state, 'online')
+
+    agentWs.close()
+  } finally {
+    await jwtRelay.stop()
+  }
 })

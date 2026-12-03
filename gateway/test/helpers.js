@@ -21,7 +21,7 @@ export async function until(check, timeoutMs = 5000) {
  * `connectors`: optional factory `store => Connectors` (the default has no OAuth client).
  * `configFile`: a config.json to import on start.
  */
-export async function startGateway({ dir, connectors, configFile, browserAdminSocket } = {}) {
+export async function startGateway({ dir, connectors, configFile, browserAdminSocket, e2e } = {}) {
   const dataDir = dir ?? mkdtempSync(join(tmpdir(), 'circle-gw-'))
   const store = new Store(join(dataDir, 'gateway.db'))
   const lines = []
@@ -38,6 +38,7 @@ export async function startGateway({ dir, connectors, configFile, browserAdminSo
     ...(connectors ? { connectors: connectors(store) } : {}),
     ...(configFile ? { configFile } : {}),
     ...(browserAdminSocket ? { browserAdminSocket } : {}),
+    ...(e2e ? { e2e } : {}),
     log: line => lines.push(line),
   })
   const urls = await gateway.start()

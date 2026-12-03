@@ -262,8 +262,23 @@ connector 的测试用一个假的 Google：授权链接的参数、伪造或重
 | 变量 | 默认（compose 里） | 说明 |
 |---|---|---|
 | `RELAY_HOST` / `RELAY_PORT` | `127.0.0.1:8090`（`0.0.0.0:8090`） | 唯一的入口：设备 `/v2/device`、`/v2/pair`，agent `/v2/agent` |
-| `RELAY_DATA_DIR` | `./data`（`/data`） | 配对过的中继设备（SQLite） |
-| `RELAY_AGENT_TOKEN`、`RELAY_AGENT_TOKEN_FILE` | —（共享卷里的文件） | agent 的凭证；文件不存在时生成 |
+| `RELAY_DATA_DIR` | `./data`（`/data`） | 已登记的租户 agent 和配对过的中继设备（SQLite） |
+| `RELAY_AGENT_TOKEN`、`RELAY_AGENT_TOKEN_FILE` | —（共享卷里的文件） | 预置的 agent 凭证（单用户模式下文件不存在时自动生成；支持逗号分隔多个） |
+| `RELAY_MULTI_TENANT` | — | 设为 `1` 时启用多租户模式，无需启动时预置 agent 凭证 |
+| `RELAY_ADMIN_TOKEN`、`RELAY_ADMIN_TOKEN_FILE` | — | 开启内网租户管理接口 `/internal/agents`（文件不存在时自动生成 `cadm_…` 凭证，注意反向代理必须拦截公网对 `/internal/*` 的访问） |
+| `RELAY_JWT_PUBLIC_KEY`、`RELAY_JWT_PUBLIC_KEY_FILE` | — | 可选：circle-server 签发账号令牌的 Ed25519 公钥（支持 PEM、JWK 或 JWKS JSON）；设置后 `/v2/pair?agent=<id>` 要求携带含该 `id` 的有效 `EdDSA` JWT（`Authorization: Bearer <jwt>` 或子协议 `circle.jwt.<jwt>`） |
+| `RELAY_REQUIRE_DEVICE_JWT` | — | 设为 `1` 时，`/v2/device` 除验证中继设备凭证外也要求携带有效账号 JWT |
+
+### 多租户管理与 circle-server 对接接口
+
+启用 `RELAY_ADMIN_TOKEN`（或 `RELAY_ADMIN_TOKEN_FILE`）后，`circle-server` 可在内网通过 `Authorization: Bearer <adminToken>` 动态管理租户 agent（免重启实时生效，数据库仅保存凭证的 SHA-256 哈希）：
+
+- `POST /internal/agents`：
+  - 传 `{ label? }`：由中继生成并返回 `{ agentId, agentToken, label }`（`agentToken` 仅返回这一次）；
+  - 传 `{ agentId, tokenHash, label? }`（或 `{ agentId?, agentToken, label? }`）：注册由 `circle-server` 自行签发的凭证（`tokenHash` 为 64 位十六进制 SHA-256），返回 `{ agentId, label }`。
+- `GET /internal/agents` / `GET /internal/agents/:id`：查询租户列表或单个租户的实时在线状态（`online`、`activeDevices`、`connectedDevices`、`lastSeenAt`，不含任何密钥）。
+- `DELETE /internal/agents/:id`：即时吊销该租户并断开其当前在线的 agent 与设备连接（设备收到关闭码 `4005`）。
+- 容器内运维命令：`circle-relay agents`、`circle-relay agent-add [label]`、`circle-relay agent-revoke <agentId>`。
 
 **home 模式**（在 agent 容器里，大多由 circle-agent 的入口脚本设好；其余变量和 v1 共用，见 [docs/v1.md](docs/v1.md#环境变量)）：
 
@@ -286,11 +301,10 @@ connector 的测试用一个假的 Google：授权链接的参数、伪造或重
 - 没有推送。
 - Noise 这一层是自己实现的，有官方测试向量和互通测试，没有第三方审计；会话内不换密钥，重连才换。
 - 模型的工具读得到模型 API key（同一个系统用户）。其他隔离的边界见 [circle-docs/browser-secrets.md](../circle-docs/browser-secrets.md) 第 4、5 节。
-- 没有在 x86 和公网上部署测试过。
 
 两种方式都有：
 
-- **多租户模式**未做：按用户路由、向 circle-server 换取 agent 凭证、唤醒休眠容器（`waking` 状态）。
+- **休眠容器唤醒**未做：中继已支持多租户动态签发、吊销与账号 JWT 校验，但唤醒托管休眠容器（`waking` 状态）待接入 circle-server。
 - 设备凭证长期有效，没有 access / refresh 两段式；吊销是即时的。
 - v1 的配对只有设置码一种；端到端用配对码，已配对的设备可以生成。
 - 没有逐 token 的流式输出：dsh 的 SDK 协议按步骤给出完整的 assistant 消息。
