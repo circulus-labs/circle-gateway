@@ -19,6 +19,7 @@
   "dependencies": {
     "@circle/e2e": "workspace:*",
     "@circle/protocol": "workspace:*",
+    "uqr": "0.1.3",
     "ws": "^8.18.0"
   },
   "devDependencies": {

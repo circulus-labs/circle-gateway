@@ -3,6 +3,8 @@
 //
 //   circle-gateway              run the gateway
 //   circle-gateway setup-code   print a new one-time setup code for pairing a device
+//   circle-gateway pairing-code ask the running home server (home mode) for a one-time pairing code
+//                               for a phone, printed as text and as a QR code
 //
 // Env (defaults in parentheses):
 //   GATEWAY_DATA_DIR (./data)              SQLite database and other state
@@ -47,8 +49,42 @@ if (process.argv[2] === 'setup-code') {
   store.close()
   process.exit(0)
 }
+if (process.argv[2] === 'pairing-code') {
+  // The end-to-end identity lives in the running home server, so ask it, on its loopback client
+  // entry, as a device that exists for this one call: pair with a fresh setup code, ask for the
+  // pairing code, then remove that device again.
+  const base = `http://${env.GATEWAY_CLIENT_HOST || '127.0.0.1'}:${env.GATEWAY_CLIENT_PORT || '8080'}`
+  const setupCode = store.createSetupCode(5 * 60_000)
+  store.close()
+  const call = async (method: string, path: string, body?: unknown, token?: string) => {
+    const res = await fetch(base + path, {
+      method,
+      headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    })
+    if (!res.ok) throw new Error(`${method} ${path}: HTTP ${res.status}${res.status === 404 && path === '/v1/e2e/pairing' ? ' (not in home mode: CIRCLE_RELAY_URL is not set)' : ''}`)
+    return res.status === 204 ? undefined : res.json()
+  }
+  try {
+    const paired = (await call('POST', '/v1/pair', { setupCode, deviceName: '命令行', platform: 'cli' })) as { deviceId: string; token: string }
+    try {
+      const { code, fingerprint, expiresAt } = (await call('POST', '/v1/e2e/pairing', {}, paired.token)) as { code: string; fingerprint: string; expiresAt: number }
+      const { terminalQr } = await import('./terminal-qr.js')
+      console.log(terminalQr(code))
+      console.log(`\nScan it in Circle on the phone, or paste this code (one-time, until ${new Date(expiresAt).toLocaleString()}):\n${code}`)
+      console.log(`The phone shows the agent fingerprint ${fingerprint}: it should match.`)
+    } finally {
+      await call('DELETE', `/v1/devices/${encodeURIComponent(paired.deviceId)}`, undefined, paired.token).catch(() => {})
+    }
+  } catch (error) {
+    const reason = (error as { cause?: { code?: string } }).cause?.code === 'ECONNREFUSED' ? `the home server is not running at ${base}` : (error as Error).message
+    console.error(`[gateway] no pairing code: ${reason}`)
+    process.exit(1)
+  }
+  process.exit(0)
+}
 if (process.argv[2] !== undefined) {
-  console.error(`unknown command "${process.argv[2]}"; try "setup-code"`)
+  console.error(`unknown command "${process.argv[2]}"; try "setup-code" or "pairing-code"`)
   process.exit(2)
 }
 
@@ -102,6 +138,7 @@ const gateway = new Gateway({
             return endpoint.createPairing()
           },
           forgetDevice: (deviceId: string) => endpoint?.forgetDevice(deviceId),
+          relay: () => endpoint?.relay,
         },
       }
     : {}),

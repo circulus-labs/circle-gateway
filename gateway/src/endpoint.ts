@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path'
 import { WebSocket, type RawData } from 'ws'
 import { KEY_AUTH_HEADER, RelayKey } from './relay-key.js'
+import { terminalQr } from './terminal-qr.js'
 import {
   RELAY_MAX_FRAME,
   acceptDeviceHandshake,
@@ -53,8 +54,16 @@ export interface EndpointOptions {
   log?: (line: string) => void
   /** Print a pairing code on every connection to the relay, not only while no device is paired. */
   alwaysAnnouncePairing?: boolean
+  /** Print the announced pairing code as a QR code too (default true). */
+  printQr?: boolean
   /** Lifetime of codes a device asks for (default 10 min); the first-run code lasts 24 h. */
   pairingTtlMs?: number
+  /**
+   * How often to check the relay connection is alive (default 20 s; 0 turns it off). A laptop that
+   * sleeps or changes network keeps a socket that looks open but goes nowhere; without this the
+   * agent would never reconnect and devices could not reach it.
+   */
+  keepaliveMs?: number
 }
 
 interface DeviceRecord {
@@ -103,6 +112,7 @@ export class Endpoint {
   private pairings: PendingPairing[] = []
   private ws: WebSocket | undefined
   private agentIdValue: string | undefined
+  private online = false
   private stopped = false
   private attempt = 0
   private retry: NodeJS.Timeout | undefined
@@ -118,6 +128,11 @@ export class Endpoint {
 
   get agentId(): string | undefined {
     return this.agentIdValue
+  }
+
+  /** Where devices reach this agent, and whether the relay connection is up right now. */
+  get relay(): { url: string; connected: boolean } {
+    return { url: this.options.publicUrl, connected: this.online }
   }
 
   get fingerprint(): string {
@@ -165,6 +180,7 @@ export class Endpoint {
     if (this.stopped) return
     const ws = new WebSocket(this.options.relayUrl, { headers: this.relayKey ? { [KEY_AUTH_HEADER]: 'key' } : { authorization: `Bearer ${this.options.relayToken}` }, maxPayload: RELAY_MAX_FRAME })
     this.ws = ws
+    this.watch(ws)
     ws.on('unexpected-response', (_req, res) => {
       this.log(`relay answered HTTP ${res.statusCode}${res.statusCode === 401 ? ' (wrong agent credential)' : ''}`)
       ws.terminate()
@@ -182,6 +198,7 @@ export class Endpoint {
     })
     ws.on('close', (code, reason) => {
       if (this.ws !== ws) return
+      this.online = false
       if (code === 4001) this.log(`the relay refused this agent: ${reason.toString() || 'unauthorized'}`)
       this.ws = undefined
       this.endSessions()
@@ -195,11 +212,33 @@ export class Endpoint {
     })
   }
 
+  /** Pings the relay; a whole interval without any answer means the socket is dead, so drop it and redial. */
+  private watch(ws: WebSocket): void {
+    const every = this.options.keepaliveMs ?? 20_000
+    if (every <= 0) return
+    let alive = true
+    const heard = () => void (alive = true)
+    ws.on('pong', heard)
+    ws.on('message', heard)
+    const timer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return
+      if (!alive) {
+        this.log('the relay stopped answering; reconnecting')
+        return ws.terminate()
+      }
+      alive = false
+      ws.ping()
+    }, every)
+    timer.unref?.()
+    ws.once('close', () => clearInterval(timer))
+  }
+
   private control(message: RelayToAgent): void {
     if (message.type === 'challenge') {
       if (this.relayKey && typeof message.nonce === 'string') this.ws?.send(JSON.stringify(this.relayKey.prove(new URL(this.options.relayUrl).host, message.nonce)))
     } else if (message.type === 'hello') {
       this.attempt = 0
+      this.online = true
       const first = this.agentIdValue === undefined
       this.agentIdValue = message.agentId
       if (first) this.log(`connected to the relay as ${message.agentId}; agent fingerprint ${this.fingerprint}`)
@@ -207,6 +246,8 @@ export class Endpoint {
         const { code } = this.createPairing(this.devices.length === 0 ? 24 * 3600_000 : undefined)
         this.log(this.devices.length === 0 ? 'no device paired yet. Pair one with this code (one-time):' : 'pairing code (one-time):')
         this.log(code)
+        // A server with no screen: scan this off the terminal with the phone.
+        if (this.options.printQr !== false) console.log(terminalQr(code))
       }
     } else if (message.type === 'open') {
       this.sessions.set(message.conn, { conn: message.conn, relayDevice: message.device, pairing: message.pairing, sockets: new Map(), chain: Promise.resolve() })
