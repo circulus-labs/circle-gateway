@@ -16,6 +16,7 @@
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
 //                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
+//                             GET /v1/agent/connectors/for-site?site=<url>
 //                             GET /v1/agent/plugins
 //                             GET/POST /v1/agent/reminders · PATCH/DELETE /v1/agent/reminders/:id
 //                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
@@ -224,6 +225,10 @@ export class Gateway {
     if (!route.includes(' /v1/agent/')) return json(res, 404, { error: 'not found' })
     if (!this.isAgent(req)) return json(res, 401, { error: 'unauthorized' })
     if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
+    if (route === 'GET /v1/agent/connectors/for-site') {
+      const site = new URL(req.url ?? '/', 'http://gateway').searchParams.get('site') ?? ''
+      return json(res, 200, { connectors: this.connectors.forSite(site) })
+    }
     if (route === 'GET /v1/agent/plugins') return json(res, 200, { plugins: this.plugins.forAgent() })
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
