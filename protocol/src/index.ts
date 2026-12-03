@@ -967,7 +967,7 @@ export const SECRET_ID = /^[a-z0-9][a-z0-9-]{0,47}$/
 export type SecretPolicy = 'auto' | 'ask'
 export const SECRET_POLICIES: readonly SecretPolicy[] = ['auto', 'ask']
 
-/** What a device sees of a stored credential: never the password or the TOTP seed. */
+/** What a device sees of a stored credential: never the password or the TOTP seed, nor any part of them. */
 export interface SecretInfo {
   /** The handle the agent uses; chosen by the server from the name or site. */
   id: string
@@ -977,8 +977,6 @@ export interface SecretInfo {
   username: string
   hasPassword: boolean
   hasTotp: boolean
-  /** "••••" plus the last two characters for passwords of 8 or more. */
-  hint: string
   policy: SecretPolicy
   createdAt: number
   updatedAt: number

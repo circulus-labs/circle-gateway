@@ -34,13 +34,13 @@ async function fakeBrowserd() {
         } else if (method === 'secrets.list') reply({ result: { secrets: [...store.values()] } })
         else if (method === 'secrets.set') {
           if (!params.input.origins?.length) return reply({ error: { code: 'secret_invalid', message: 'list 1 to 20 sites' } })
-          const info = { id: params.id, name: params.input.name, origins: params.input.origins, username: params.input.username ?? '', hasPassword: true, hasTotp: false, hint: '••••00', createdAt: 1, updatedAt: 1 }
+          const info = { id: params.id, name: params.input.name, origins: params.input.origins, username: params.input.username ?? '', hasPassword: true, hasTotp: false, createdAt: 1, updatedAt: 1 }
           store.set(params.id, info)
           reply({ result: { secret: info } })
         } else if (method === 'secrets.create') {
           created.push(params)
           const id = `made-${created.length}`
-          const info = { id, name: params.input.name, origins: params.input.origins, username: params.input.username ?? '', hasPassword: true, hasTotp: false, hint: '••••00', policy: params.input.policy ?? 'auto', createdAt: 1, updatedAt: 1, ...(params.temporary ? { temporary: true } : {}) }
+          const info = { id, name: params.input.name, origins: params.input.origins, username: params.input.username ?? '', hasPassword: true, hasTotp: false, policy: params.input.policy ?? 'auto', createdAt: 1, updatedAt: 1, ...(params.temporary ? { temporary: true } : {}) }
           if (!params.temporary) store.set(id, info)
           reply({ result: { secret: info } })
         } else if (method === 'secrets.delete') reply({ result: { deleted: store.delete(params.id) } })
