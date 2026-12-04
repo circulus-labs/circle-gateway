@@ -56,6 +56,8 @@ import {
   type PapersResponse,
   type HistoryResponse,
   type ConnectResponse,
+  type ConnectorFinished,
+  type ConnectorFinishRequest,
   type ToolPolicyRequest,
   type PluginEnabledRequest,
   type PluginsResponse,
@@ -563,6 +565,40 @@ export class Gateway {
         const started = this.connectors.begin(connect[1]!, `${base}/v1/oauth/callback`)
         this.log(`device ${deviceId} started connecting ${connect[1]}`)
         return started
+      })
+    }
+    const oauthClient = /^(PUT|DELETE) \/v1\/connectors\/([\w-]+)\/oauth-client$/.exec(route)
+    if (oauthClient) {
+      const id = oauthClient[2]!
+      if (oauthClient[1] === 'DELETE') {
+        return this.connectorCall(res, () => {
+          this.log(`device ${deviceId} removed the OAuth client for ${id}`)
+          return this.connectors.removeClient(id)
+        })
+      }
+      let file: unknown
+      try {
+        file = JSON.parse(await readBody(req))
+      } catch {
+        return json(res, 400, { error: 'invalid', message: '这不是 JSON 文件。要导入的是 Google Cloud 下载的 client_secret_….json。' })
+      }
+      return this.connectorCall(res, () => {
+        this.log(`device ${deviceId} imported an OAuth client for ${id}`)
+        return this.connectors.importClient(id, file)
+      })
+    }
+    const finish = /^POST \/v1\/connectors\/([\w-]+)\/finish$/.exec(route)
+    if (finish) {
+      let body: Partial<ConnectorFinishRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<ConnectorFinishRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, async (): Promise<ConnectorFinished> => {
+        const done = await this.connectors.finishFromUrl(body?.url)
+        this.log(`device ${deviceId} finished connecting ${finish[1]} by pasting the redirect`)
+        return done
       })
     }
     const policy = /^PUT \/v1\/connectors\/([\w-]+)\/tools\/([\w-]+)$/.exec(route)

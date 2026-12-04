@@ -2,7 +2,8 @@
 // for the agent. Google is faked through the injected fetch.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Connectors, GOOGLE, unseal } from '../dist/connectors.js'
@@ -253,5 +254,74 @@ test('tool policies: defaults, changes, validation, and they survive a reconnect
     assert.equal((await gmail()).tools.find(t => t.name === 'gmail_send').policy, 'deny')
   } finally {
     await gw.stop()
+  }
+})
+
+test('bring your own OAuth client: import, validate, connect by pasting the redirect, replace, remove', async () => {
+  const google = fakeGoogle()
+  const clientDir = mkdtempSync(join(tmpdir(), 'circle-oauth-'))
+  const clientFile = join(clientDir, 'google-oauth-client.json')
+  const make = store => new Connectors({ store, key: KEY, googleClientFile: clientFile, fetch: google.http })
+  const gw = await startGateway({ connectors: make })
+  const put = body => fetch(`${gw.http}/v1/connectors/gmail/oauth-client`, { method: 'PUT', headers: { ...auth(token), 'content-type': 'application/json' }, body })
+  let token
+  try {
+    ;({ token } = await pair(gw))
+    let list = await (await fetch(`${gw.http}/v1/connectors`, { headers: auth(token) })).json()
+    assert.equal(list.connectors[0].available, false)
+    assert.equal(list.connectors[0].oauthClient, undefined)
+
+    // Only a Desktop app client file is accepted; nothing is stored on a bad import.
+    assert.equal((await fetch(`${gw.http}/v1/connectors/gmail/oauth-client`, { method: 'PUT', body: '{}' })).status, 401)
+    for (const [body, pattern] of [
+      ['not json', /JSON/],
+      [JSON.stringify({ hello: 1 }), /不是 Google Cloud/],
+      [JSON.stringify({ web: { client_id: 'x.apps.googleusercontent.com', client_secret: 's' } }), /桌面应用/],
+      [JSON.stringify({ installed: { client_id: 'nope', client_secret: 's' } }), /client_id/],
+    ]) {
+      const res = await put(body)
+      assert.equal(res.status, 400, body)
+      assert.match((await res.json()).message, pattern)
+    }
+    assert.ok(!existsSync(clientFile))
+
+    // A good file turns the connector on, kept with mode 600; the secret is never sent back.
+    const file = { installed: { client_id: CLIENT.clientId, client_secret: CLIENT.clientSecret, project_id: 'circle-test', auth_uri: 'x' } }
+    const imported = await (await put(JSON.stringify(file))).json()
+    assert.equal(imported.available, true)
+    assert.deepEqual(imported.oauthClient, { clientId: CLIENT.clientId, projectId: 'circle-test', source: 'imported' })
+    assert.ok(!JSON.stringify(imported).includes(CLIENT.clientSecret))
+    assert.equal(statSync(clientFile).mode & 0o777, 0o600)
+
+    // The browser lands on 127.0.0.1 somewhere else: the user pastes the address instead.
+    const started = await (await fetch(`${gw.http}/v1/connectors/gmail/connect`, { method: 'POST', headers: auth(token) })).json()
+    const state = new URL(started.url).searchParams.get('state')
+    const finish = url => fetch(`${gw.http}/v1/connectors/gmail/finish`, { method: 'POST', headers: { ...auth(token), 'content-type': 'application/json' }, body: JSON.stringify({ url }) })
+    assert.match((await (await finish('garbage')).json()).message, /完整的网址/)
+    assert.match((await (await finish('http://127.0.0.1:1/v1/oauth/callback?code=good-code')).json()).message, /没有授权结果/)
+    const done = await finish(`http://127.0.0.1:1/v1/oauth/callback?state=${state}&code=good-code&scope=x`)
+    assert.equal(done.status, 200)
+    assert.deepEqual(await done.json(), { name: 'Gmail', account: 'me@example.com' })
+
+    // It survives a restart.
+    await gw.gateway.stop()
+    const again = make(gw.store)
+    assert.equal(again.list()[0].oauthClient.projectId, 'circle-test')
+
+    // Re-importing the same client keeps the grant; a different client drops it (revoked).
+    await again.importClient('gmail', file)
+    assert.equal(again.list()[0].status, 'connected')
+    await again.importClient('gmail', { installed: { client_id: 'other.apps.googleusercontent.com', client_secret: 'z' } })
+    assert.equal(again.list()[0].status, 'disconnected')
+    assert.deepEqual(google.state.revokeCalls, ['rt-very-secret'])
+
+    // Removing it turns the connector off again.
+    const removed = await again.removeClient('gmail')
+    assert.equal(removed.available, false)
+    assert.ok(!existsSync(clientFile))
+    await assert.rejects(again.removeClient('gmail'), /没有导入过/)
+  } finally {
+    await gw.stop()
+    rmSync(clientDir, { recursive: true, force: true })
   }
 })

@@ -417,8 +417,14 @@ export interface ConnectorInfo {
   name: string
   description: string
   provider: 'google'
-  /** False when the server has no OAuth app for this provider, so it cannot be connected. */
+  /**
+   * False when the server has no OAuth app for this provider, so it cannot be connected. Circle has
+   * no shared Google app: each user creates their own in Google Cloud and imports it
+   * (PUT /v1/connectors/:id/oauth-client).
+   */
   available: boolean
+  /** The provider's OAuth app this server uses, when it has one. */
+  oauthClient?: OAuthClientInfo
   /** `expired`: the grant stopped working (revoked, or a test-mode app's 7-day limit); connect again. */
   status: 'disconnected' | 'connected' | 'expired'
   /** Account the connector acts as, e.g. the Gmail address. */
@@ -427,6 +433,14 @@ export interface ConnectorInfo {
   /** Connected, but the grant predates permissions newer tools need: connect again to use them. */
   outdated?: boolean
   tools: ConnectorTool[]
+}
+/** Which OAuth app a connector authorizes with (never the secret). */
+export interface OAuthClientInfo {
+  clientId: string
+  /** The Google Cloud project, when the imported file names it. */
+  projectId?: string
+  /** `imported`: the user's own app, sent from a client, removable. `server`: set by the server's operator. */
+  source: 'imported' | 'server'
 }
 export interface ConnectorsResponse {
   connectors: ConnectorInfo[]
@@ -439,6 +453,27 @@ export interface ConnectorsResponse {
 export interface ConnectResponse {
   url: string
   expiresAt: number
+}
+
+/**
+ * PUT /v1/connectors/:id/oauth-client (auth): the body is the JSON file Google Cloud Console
+ * downloads for an OAuth client of type "Desktop app" (`{"installed": {...}}`). It applies to every
+ * connector of the same provider; grants made with a previous app are disconnected. Answers the
+ * updated ConnectorInfo. DELETE removes an imported app (and disconnects its grants).
+ */
+export type OAuthClientFile = Record<string, unknown>
+
+/**
+ * POST /v1/connectors/:id/finish (auth): when the browser could not reach the server's callback
+ * (it runs on another machine, e.g. a phone), the user pastes the address the browser ended up on.
+ * Answers ConnectorFinished.
+ */
+export interface ConnectorFinishRequest {
+  url: string
+}
+export interface ConnectorFinished {
+  name: string
+  account: string
 }
 
 /** PUT /v1/connectors/:id/tools/:tool (auth): change one tool's policy; answers the updated ConnectorInfo. */
