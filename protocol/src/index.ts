@@ -47,6 +47,20 @@ export interface AgentStatus {
   detail?: string
   /** Model as `provider/model`. */
   model?: string
+  /**
+   * Background work the agent delegated (subagents) that is still running. Absent when none: the
+   * conversation is free while they run, and each one reports back when it ends.
+   */
+  background?: BackgroundTask[]
+}
+
+/** A subagent the agent started from the main conversation; see `subagent_started`. */
+export interface BackgroundTask {
+  /** The child session id. */
+  id: string
+  /** The agent's short description of the work, when it gave one. */
+  description?: string
+  startedAt: number
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +214,22 @@ export type ConversationEvent = EventBase &
      * message while the agent is away), which tells the user in its own words.
      */
     | { kind: 'reminder_due'; reminder: Reminder }
+    /**
+     * The agent handed work to a subagent that runs in the background (dsh's `subagent` /
+     * `subagent_fork` tools); the conversation stays free meanwhile. `id` is the child session.
+     */
+    | { kind: 'subagent_started'; id: string; description?: string }
+    /**
+     * That background work ended. `summary` is the start of the subagent's last answer (up to
+     * SUBAGENT_SUMMARY_LIMIT characters); the agent itself then reports to the user in a new turn.
+     */
+    | {
+        kind: 'subagent_finished'
+        id: string
+        description?: string
+        outcome: 'completed' | 'error' | 'aborted' | 'other'
+        summary?: string
+      }
     | {
         kind: 'notice'
         level: 'info' | 'warning'
@@ -212,6 +242,8 @@ export type ConversationEvent = EventBase &
   )
 
 export type ConversationEventKind = ConversationEvent['kind']
+
+export const SUBAGENT_SUMMARY_LIMIT = 600
 
 /**
  * - backlog_dropped: some agent updates were lost while the gateway was disconnected (`count`)
@@ -287,6 +319,8 @@ export type ServerMessage =
   | { type: 'settings'; settings: ModelSettings & { lastError?: string } }
   /** The paper library (papers, notes or translations) changed. Not history: refetch GET /v1/papers. */
   | { type: 'papers_changed' }
+  /** The 动态 feed changed (new items, a like, a refresh started or ended). Not history: refetch GET /v1/feeds. */
+  | { type: 'feeds_changed' }
   | { type: 'error'; code: ErrorCode; message: string }
   | { type: 'pong' }
 
@@ -317,15 +351,19 @@ export interface InfoResponse {
 }
 
 /**
- * - reminders: the user's reminders (GET /v1/reminders …), the 日程 panel
+ * - reminders: the user's reminders (GET /v1/reminders …): the 目标 panel shows the user's to-dos,
+ *   the 定时任务 panel the agent's scheduled tasks (reminders with a task, with the tasks feature)
  * - settings: model settings (GET/PATCH /v1/settings, provider keys, GET /v1/models), the 模型 settings pane
  * - papers: the paper library the agent keeps (GET /v1/papers …), the 文献 panel
  * - plugins: the agent's Circle plugins, their switches and tool permissions (GET /v1/plugins …),
  *   the 插件 settings pane
  * - e2e-pairing: home mode, the agent's own Mac on the loopback entry asks for a pairing code for a
  *   device that comes through the relay (POST /v1/e2e/pairing), the 添加设备 settings section
+ * - tasks: reminders can carry a `task` the agent runs in the background when they come due, and
+ *   repeat (`repeat`); POST /v1/reminders/:id/run runs one now
+ * - feeds: the 动态 feed the agent curates for the user (GET /v1/feeds …), the 动态 panel
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'e2e-pairing'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'e2e-pairing' | 'tasks' | 'feeds'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -409,7 +447,7 @@ export interface ToolPolicyRequest {
 }
 
 /**
- * A Circle dsh plugin in the agent (circle-plugins), e.g. 文献 (papers) or 日程 (reminders). Unlike
+ * A Circle dsh plugin in the agent (circle-plugins), e.g. 文献 (papers) or 目标和定时任务 (reminders). Unlike
  * a connector it needs no account; the user can turn it off, and set each tool like a connector's.
  * Its tools use the same shape as a connector's (`access`, `policy`, `defaultPolicy`).
  */
@@ -667,9 +705,24 @@ export interface Reminder {
   createdAt: number
   updatedAt: number
   createdBy: 'user' | 'agent'
-  /** When the gateway told the agent this reminder was due. Cleared when `dueAt` changes. */
+  /**
+   * When the gateway last told the agent this reminder was due. A reminder is waiting to fire while
+   * `firedAt` is absent or earlier than `dueAt` (a repeating one moves `dueAt` on when it fires).
+   */
   firedAt?: number
+  /**
+   * A scheduled task (feature `tasks`): what the agent should do when the reminder comes due. The
+   * agent runs it in the background (a subagent) and reports the result in the conversation. A
+   * one-off task is marked completed when it fires; a repeating one moves on to its next time.
+   * Clients list reminders with a task as the agent's 定时任务, the rest as the user's 目标 (to-dos).
+   */
+  task?: string
+  /** Repeats (needs `dueAt`): when it fires, `dueAt` moves to the next occurrence in the gateway's time zone. */
+  repeat?: ReminderRepeat
 }
+
+export type ReminderRepeat = 'daily' | 'weekdays' | 'weekly' | 'monthly'
+export const REMINDER_REPEATS: readonly ReminderRepeat[] = ['daily', 'weekdays', 'weekly', 'monthly']
 
 /**
  * POST /v1/reminders (auth) creates one (`title` required) and answers it (201); PATCH
@@ -683,6 +736,10 @@ export interface ReminderInput {
   dueDate?: string | null
   dueAt?: number | null
   completed?: boolean
+  /** `null` clears it (the reminder stops being a task). */
+  task?: string | null
+  /** `null` clears it. Needs a `dueAt` (given here or already on the reminder). */
+  repeat?: ReminderRepeat | null
 }
 
 /** GET /v1/reminders (auth): every open reminder, then the most recently completed ones. */
@@ -692,6 +749,7 @@ export interface RemindersResponse {
 
 export const REMINDER_TITLE_LIMIT = 500
 export const REMINDER_NOTES_LIMIT = 4000
+export const REMINDER_TASK_LIMIT = 4000
 
 /** Validates a reminder body. `create` requires a title. Returns an error string instead of throwing. */
 export function parseReminderInput(value: unknown, mode: 'create' | 'update'): ReminderInput | { error: string } {
@@ -720,6 +778,16 @@ export function parseReminderInput(value: unknown, mode: 'create' | 'update'): R
     if (typeof value.completed !== 'boolean') return { error: 'completed must be true or false' }
     input.completed = value.completed
   }
+  if (value.task !== undefined) {
+    if (value.task !== null && typeof value.task !== 'string') return { error: 'task must be a string or null' }
+    if (typeof value.task === 'string' && value.task.length > REMINDER_TASK_LIMIT) return { error: `task can be up to ${REMINDER_TASK_LIMIT} characters` }
+    input.task = typeof value.task === 'string' && value.task.trim() !== '' ? value.task.trim() : null
+  }
+  if (value.repeat !== undefined) {
+    if (value.repeat !== null && !REMINDER_REPEATS.includes(value.repeat as ReminderRepeat)) return { error: `repeat must be one of ${REMINDER_REPEATS.join(', ')} or null` }
+    input.repeat = value.repeat as ReminderRepeat | null
+  }
+  if (typeof input.repeat === 'string' && (input.dueDate !== undefined && input.dueDate !== null)) return { error: 'repeat needs a time (dueAt), not a day' }
   return input
 }
 
@@ -828,6 +896,136 @@ export function parsePaperDocumentInput(value: unknown): PaperDocumentInput | { 
   if (typeof value.title !== 'string' || !value.title.trim() || value.title.length > 500) return { error: 'title must be a string of 1–500 characters' }
   if (typeof value.content !== 'string') return { error: 'content must be a string' }
   return { title: value.title.trim(), content: value.content }
+}
+
+// ---------------------------------------------------------------------------
+// Feeds (动态): things the agent picked for the user, mostly news on their interests (circle-plugins'
+// @circle/dsh-feeds). The agent writes them through the agent entry, on a timer or whenever it
+// comes across something worth showing ("callback"); devices read them, like or hide them, and ask
+// for a refresh. Kept here so devices can browse while the agent is away.
+// ---------------------------------------------------------------------------
+
+/**
+ * - news: an article from the web, picked for the user's interests
+ * - note: something the agent wants the user to see that is not an article (a deadline it noticed
+ *   in an email, the result of background work worth keeping, a tip)
+ */
+export type FeedKind = 'news' | 'note'
+export const FEED_KINDS: readonly FeedKind[] = ['news', 'note']
+
+export interface FeedItem {
+  /** `feed_…`, assigned by the gateway. */
+  id: string
+  kind: FeedKind
+  title: string
+  /** A few sentences in the user's language. */
+  summary: string
+  url?: string
+  /** Publisher or site, e.g. "The Verge". */
+  source?: string
+  /** The interest it was picked for, e.g. "AI 安全". */
+  topic?: string
+  /** Why the agent thinks the user cares, one short line. */
+  reason?: string
+  /** The image's bytes are at GET /v1/feeds/:id/image. */
+  image?: { mimeType: string; width?: number; height?: number }
+  publishedAt?: number
+  createdAt: number
+  liked: boolean
+}
+
+/** GET /v1/feeds?before=<createdAt>&limit=<n> (auth): newest first; hidden items are left out. */
+export interface FeedsResponse {
+  items: FeedItem[]
+  /** More, older items exist (page with `before` = the last item's `createdAt`). */
+  more: boolean
+  state: FeedState
+}
+
+/** How the agent's feed work is going. */
+export interface FeedState {
+  /** The agent is fetching new items right now. */
+  refreshing: boolean
+  lastRefreshAt?: number
+  /** A device asked for a refresh at this time and the agent has not done it yet. */
+  refreshRequestedAt?: number
+  /** Why the last refresh produced nothing, for the client to explain: `no_profile`, `no_model`, `search_failed`, … */
+  lastError?: { code: string; message: string; at: number }
+  /** When the agent last updated the user profile (USER.md) the feed is picked by. */
+  profiledAt?: number
+}
+
+/** PATCH /v1/feeds/:id (auth). */
+export interface FeedPatch {
+  liked?: boolean
+  /** Hide it from the feed for good (the agent also learns from it). */
+  hidden?: boolean
+}
+
+/** One item the agent posts (POST /v1/agent/feeds { items }). */
+export interface FeedItemInput {
+  kind?: FeedKind
+  title: string
+  summary: string
+  url?: string
+  source?: string
+  topic?: string
+  reason?: string
+  publishedAt?: number
+}
+
+export const FEED_TITLE_LIMIT = 300
+export const FEED_SUMMARY_LIMIT = 2000
+export const FEED_IMAGE_LIMIT = 3 * 1024 * 1024
+export const FEED_POST_LIMIT = 30
+
+export function parseFeedItemInput(value: unknown): FeedItemInput | { error: string } {
+  if (!isObject(value)) return { error: 'each item must be a JSON object' }
+  const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined)
+  const title = text(value.title, FEED_TITLE_LIMIT)
+  const summary = text(value.summary, FEED_SUMMARY_LIMIT)
+  if (!title) return { error: 'title must be a non-empty string' }
+  if (!summary) return { error: 'summary must be a non-empty string' }
+  if (value.kind !== undefined && !FEED_KINDS.includes(value.kind as FeedKind)) return { error: `kind must be one of ${FEED_KINDS.join(', ')}` }
+  const input: FeedItemInput = { title, summary, ...(value.kind ? { kind: value.kind as FeedKind } : {}) }
+  if (value.url !== undefined && value.url !== null) {
+    if (typeof value.url !== 'string' || !/^https?:\/\/[^\s]+$/i.test(value.url.trim()) || value.url.length > 2000) return { error: 'url must be an http(s) link' }
+    input.url = value.url.trim()
+  }
+  const source = text(value.source, 100)
+  const topic = text(value.topic, 60)
+  const reason = text(value.reason, 300)
+  if (source) input.source = source
+  if (topic) input.topic = topic
+  if (reason) input.reason = reason
+  if (value.publishedAt !== undefined && value.publishedAt !== null) {
+    if (!Number.isSafeInteger(value.publishedAt) || (value.publishedAt as number) <= 0) return { error: 'publishedAt must be epoch milliseconds' }
+    input.publishedAt = value.publishedAt as number
+  }
+  return input
+}
+
+/** The agent's report on its feed work (PUT /v1/agent/feeds/state). */
+export interface FeedStatePatch {
+  refreshing?: boolean
+  /** A refresh finished (successfully or not) at this time. */
+  lastRefreshAt?: number
+  lastError?: { code: string; message: string } | null
+  profiledAt?: number
+}
+
+/**
+ * GET /v1/agent/feeds/state: the feed state plus what the agent needs to do its feed work: the
+ * model the user picked (as a dsh route) and how far the profile has read the conversation.
+ */
+export interface AgentFeedState extends FeedState {
+  model: { provider: string; model: string; reasoning?: string }
+}
+
+/** GET /v1/agent/history?since=<seq>&limit=<n>: the conversation's words, for the profile (USER.md). */
+export interface AgentHistoryResponse {
+  messages: Array<{ seq: number; time: number; role: 'user' | 'assistant'; text: string }>
+  latestSeq: number
 }
 
 /** A real calendar day written as YYYY-MM-DD. */
