@@ -22,6 +22,7 @@
 //                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
 //                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
 //                             POST /v1/agent/credential-requests (answers once the user has)
+//                             POST /v1/agent/browser-handoffs (answers once the user is done)
 //                             GET/POST /v1/agent/feeds · PUT /v1/agent/feeds/:id/image · GET/PUT /v1/agent/feeds/state
 //                             GET /v1/agent/history (the conversation's words, for the user profile)
 //
@@ -50,6 +51,7 @@ import {
   parseSettingsPatch,
   type CredentialRequest,
   type AgentHistoryResponse,
+  type BrowserClientMessage,
   type FeedsResponse,
   type SettingsResponse,
   type PaperDocumentKind,
@@ -266,6 +268,7 @@ export class Gateway {
     if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
     if (route.startsWith(`${req.method} /v1/agent/papers/`)) return this.onAgentPapers(req, res, route)
     if (route.startsWith(`${req.method} /v1/agent/credential-requests`)) return this.onCredentialRequest(req, res, route)
+    if (route.startsWith(`${req.method} /v1/agent/browser-handoffs`)) return this.onBrowserHandoff(req, res, route)
     if (route.startsWith(`${req.method} /v1/agent/feeds`)) return this.onAgentFeeds(req, res, route)
     if (route === 'GET /v1/agent/history') return this.onAgentHistory(req, res)
     json(res, 404, { error: 'not found' })
@@ -358,6 +361,38 @@ export class Gateway {
       gone.signal,
     )
     this.log(`credential requested for ${origin} (${cardId})`)
+    const result = await outcome
+    if (!res.destroyed) json(res, 200, { cardId, ...result })
+  }
+
+  /**
+   * A tool in the agent asks the user to do something in its browser (feature "browser-input"):
+   * opens a browser card and answers when the user is done or skips it. Closing the request
+   * withdraws the card.
+   */
+  private async onBrowserHandoff(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    if (!this.browserd) return json(res, 404, { error: 'not_found', message: 'this server has no browser' })
+    if (route !== 'POST /v1/agent/browser-handoffs') return json(res, 404, { error: 'not found' })
+    let body: Record<string, unknown>
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>
+    } catch {
+      return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+    }
+    const text = (value: unknown, max: number) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined)
+    const reason = text(body.reason, 500)
+    if (!reason) return json(res, 400, { error: 'invalid', message: 'say what the user should do: "reason"' })
+    const url = text(body.url, 2000)
+    const toolCallId = text(body.toolCallId, 200)
+    const gone = new AbortController()
+    res.on('close', () => {
+      if (!res.writableFinished) gone.abort()
+    })
+    const { cardId, outcome } = this.conversation.requestBrowserHandoff(
+      { reason, ...(url && /^https?:\/\//.test(url) ? { url } : {}), ...(toolCallId ? { toolCallId } : {}) },
+      gone.signal,
+    )
+    this.log(`browser handoff asked (${cardId})`)
     const result = await outcome
     if (!res.destroyed) json(res, 200, { cardId, ...result })
   }
@@ -473,19 +508,39 @@ export class Gateway {
     const token = bearer(req) ?? subprotocolToken(req)
     const deviceId = token ? this.store.authenticateDevice(token) : undefined
     if (!deviceId) return reject(socket, 401, 'Unauthorized')
-    if (path === '/v1/browser') return this.clientWss.handleUpgrade(req, socket, head, ws => this.onBrowserView(ws))
+    if (path === '/v1/browser') return this.clientWss.handleUpgrade(req, socket, head, ws => this.onBrowserView(ws, deviceId))
     this.clientWss.handleUpgrade(req, socket, head, ws => this.onClientConnection(ws, deviceId))
   }
 
-  /** WS /v1/browser: the agent's browser, live, for as long as the device watches. */
-  private onBrowserView(ws: WebSocket): void {
-    const stop = this.browserd!.subscribe(
+  /**
+   * WS /v1/browser: the agent's browser, live, for as long as the device watches; and the user's
+   * input on it (BrowserClientMessage), relayed to browserd on the same connection.
+   */
+  private onBrowserView(ws: WebSocket, deviceId: string): void {
+    const view = this.browserd!.subscribe(
       event => {
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event))
       },
       () => ws.close(1011, 'browserd went away'),
     )
-    ws.on('close', stop)
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return
+      const text = data.toString()
+      if (text.length > 16_384) return
+      let message: Partial<BrowserClientMessage>
+      try {
+        message = JSON.parse(text) as Partial<BrowserClientMessage>
+      } catch {
+        return
+      }
+      // browserd checks each input in full; this only routes.
+      if (message.type === 'input' && typeof message.input === 'object' && message.input !== null) view.send('view.input', message.input as unknown as Record<string, unknown>)
+      else if (message.type === 'control' && typeof message.take === 'boolean') {
+        view.send('view.control', { take: message.take })
+        if (!message.take) this.conversation.finishBrowserHandoffs(deviceId)
+      }
+    })
+    ws.on('close', view.stop)
     ws.on('error', () => {})
   }
 
@@ -547,7 +602,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
+        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser', 'browser-input'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
       }
       const relay = this.options.e2e?.relay?.()
       if (relay) info.relay = relay

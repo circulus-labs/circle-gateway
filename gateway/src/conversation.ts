@@ -13,6 +13,9 @@ import {
   type BackgroundTask,
   type Card,
   type CardResponse,
+  type BrowserCard,
+  type BrowserHandoffOutcome,
+  type BrowserHandoffRequest,
   type CredentialCard,
   type ClientMessage,
   type ConversationEvent,
@@ -124,6 +127,8 @@ export class Conversation {
   // is answering right now.
   private readonly credentialWaiters = new Map<string, (outcome: CredentialOutcome) => void>()
   private readonly answeringCredential = new Set<string>()
+  // Browser cards (see requestBrowserHandoff): the tool call waiting on each.
+  private readonly browserWaiters = new Map<string, (outcome: BrowserHandoffOutcome) => void>()
 
   constructor(private readonly options: ConversationOptions) {
     this.store = options.store
@@ -138,7 +143,7 @@ export class Conversation {
       { keepaliveMs: options.keepaliveMs, log: options.log },
     )
     // Credential cards from before a restart: nothing polls for them any more.
-    for (const stored of this.store.openCards()) if (stored.card.kind === 'credential') this.closeCard(stored.card.id, 'aborted')
+    for (const stored of this.store.openCards()) if (stored.card.kind === 'credential' || stored.card.kind === 'browser') this.closeCard(stored.card.id, 'aborted')
   }
 
   status(): AgentStatus {
@@ -180,6 +185,7 @@ export class Conversation {
     for (const card of this.store.openCards()) {
       this.closeCard(card.card.id, 'aborted')
       if (card.card.kind === 'credential') this.settleCredential(card.card.id, { status: 'aborted' })
+      if (card.card.kind === 'browser') this.settleBrowser(card.card.id, { status: 'aborted' })
     }
     this.store.clearAllUndelivered()
   }
@@ -425,6 +431,10 @@ export class Conversation {
       this.closeCard(cardId, 'answered', response, peer.deviceId)
       return this.settleCredential(cardId, { status: 'cancelled' })
     }
+    if (stored.card.kind === 'browser') {
+      this.closeCard(cardId, 'answered', response, peer.deviceId)
+      return this.settleBrowser(cardId, response.action === 'done' ? { status: 'done', ...(response.note ? { note: response.note } : {}) } : { status: 'cancelled' })
+    }
     const result = dshResult(stored.card.kind, response)
     const delivered = this.agent.respond(JSON.parse(stored.rpcId) as JsonRpcId, result)
     this.closeCard(cardId, 'answered', response, peer.deviceId, delivered ? undefined : result)
@@ -477,6 +487,44 @@ export class Conversation {
   private settleCredential(cardId: string, outcome: CredentialOutcome): void {
     const waiter = this.credentialWaiters.get(cardId)
     this.credentialWaiters.delete(cardId)
+    waiter?.(outcome)
+  }
+
+  // ------------------------------------------------------------------ browser cards
+  //
+  // A tool in the agent needs the user to do something in its browser (a captcha, a phone check).
+  // It opens a card here and waits; the user takes the browser over in the 浏览器 panel and says
+  // done on the card, or hands the browser back there (finishBrowserHandoffs).
+
+  /** Opens a browser card. `outcome` settles when the user is done or skips it, the agent stops waiting, or the runtime restarts. */
+  requestBrowserHandoff(request: BrowserHandoffRequest, signal: AbortSignal): { cardId: string; outcome: Promise<BrowserHandoffOutcome> } {
+    const card: BrowserCard = { id: newCardId(), kind: 'browser', createdAt: Date.now(), ...request }
+    this.store.putCard({ card, rpcId: JSON.stringify(`browser:${card.id}`), status: 'open' })
+    this.record({ kind: 'card', card })
+    const outcome = new Promise<BrowserHandoffOutcome>(resolve => this.browserWaiters.set(card.id, resolve))
+    const withdraw = () => {
+      if (!this.browserWaiters.has(card.id) || this.store.getCard(card.id)?.status !== 'open') return
+      this.closeCard(card.id, 'canceled')
+      this.settleBrowser(card.id, { status: 'aborted' })
+    }
+    if (signal.aborted) withdraw()
+    else signal.addEventListener('abort', withdraw, { once: true })
+    void outcome.then(() => signal.removeEventListener('abort', withdraw))
+    return { cardId: card.id, outcome }
+  }
+
+  /** The user handed the browser back from the live view: that answers every open browser card. */
+  finishBrowserHandoffs(deviceId?: string): void {
+    for (const stored of this.store.openCards()) {
+      if (stored.card.kind !== 'browser') continue
+      this.closeCard(stored.card.id, 'answered', { action: 'done' }, deviceId)
+      this.settleBrowser(stored.card.id, { status: 'done' })
+    }
+  }
+
+  private settleBrowser(cardId: string, outcome: BrowserHandoffOutcome): void {
+    const waiter = this.browserWaiters.get(cardId)
+    this.browserWaiters.delete(cardId)
     waiter?.(outcome)
   }
 

@@ -16,6 +16,7 @@ async function fakeBrowserd() {
   const store = new Map()
   const viewers = new Set()
   const created = []
+  const inputs = []
   const server = createServer(socket => {
     socket.setEncoding('utf8')
     let buffer = ''
@@ -31,6 +32,10 @@ async function fakeBrowserd() {
           viewers.add(socket)
           reply({ result: { subscribed: true } })
           socket.write(`${JSON.stringify({ event: 'frame', mime: 'image/jpeg', data: 'AAAA', url: 'https://example.com/' })}\n`)
+        } else if (method === 'view.input' || method === 'view.control') {
+          inputs.push({ method, params, viewer: viewers.has(socket) })
+          reply({ result: { ok: true } })
+          if (method === 'view.control') socket.write(`${JSON.stringify({ event: 'control', by: params.take ? 'user' : 'agent' })}\n`)
         } else if (method === 'secrets.list') reply({ result: { secrets: [...store.values()] } })
         else if (method === 'secrets.set') {
           if (!params.input.origins?.length) return reply({ error: { code: 'secret_invalid', message: 'list 1 to 20 sites' } })
@@ -48,7 +53,7 @@ async function fakeBrowserd() {
     })
   })
   await new Promise(r => server.listen(path, r))
-  return { path, created, close: () => { server.close(); rmSync(dir, { recursive: true, force: true }) } }
+  return { path, created, inputs, close: () => { server.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 
 test('without browserd there are no credential or browser features', async () => {
@@ -170,6 +175,74 @@ test('credential cards end when the runtime restarts', async () => {
     gw.gateway.conversation['forgetRuntime']()
     assert.deepEqual(await waiting, { cardId: card.id, status: 'aborted' })
     assert.equal((await client.event('card_closed')).reason, 'aborted')
+    client.close()
+  } finally {
+    await gw.stop()
+    bd.close()
+  }
+})
+
+test('the device drives the browser: input goes to browserd on the view connection; handing it back answers browser cards', async () => {
+  const bd = await fakeBrowserd()
+  const gw = await startGateway({ browserAdminSocket: bd.path })
+  try {
+    assert.ok((await (await fetch(`${gw.http}/v1/info`)).json()).features.includes('browser-input'))
+    const { token } = await pair(gw)
+    const client = await connectClient(gw, token)
+    const ask = (body, signal) =>
+      fetch(`${gw.agentHttp}/v1/agent/browser-handoffs`, { method: 'POST', headers: { authorization: `Bearer ${AGENT_TOKEN}` }, body: JSON.stringify(body), signal }).then(r => r.json())
+
+    // The agent asks; the card says what and where.
+    const waiting = ask({ reason: '请登录 X，出现了验证码', url: 'https://x.com/i/flow/login', toolCallId: 'call-9' })
+    const card = (await client.event('card')).card
+    assert.deepEqual({ ...card, id: undefined, createdAt: undefined }, { id: undefined, createdAt: undefined, kind: 'browser', reason: '请登录 X，出现了验证码', url: 'https://x.com/i/flow/login', toolCallId: 'call-9' })
+
+    // The user's input reaches browserd on the viewing connection, in order; junk is dropped.
+    const ws = new WebSocket(gw.clientWs.replace('/v1/client', '/v1/browser'), { headers: { authorization: `Bearer ${token}` } })
+    const events = []
+    ws.on('message', data => events.push(JSON.parse(data.toString())))
+    await new Promise((resolve, reject) => {
+      ws.once('open', resolve)
+      ws.once('error', reject)
+    })
+    ws.send(JSON.stringify({ type: 'input', input: { type: 'mouse', action: 'down', x: 0.5, y: 0.5 } }))
+    ws.send('not json')
+    ws.send(JSON.stringify({ type: 'eval', code: 'x' }))
+    ws.send(JSON.stringify({ type: 'input', input: { type: 'text', text: '你好' } }))
+    ws.send(JSON.stringify({ type: 'control', take: false }))
+    assert.deepEqual(await waiting, { cardId: card.id, status: 'done' })
+    assert.deepEqual((await client.event('card_closed', e => e.cardId === card.id)).response, { action: 'done' })
+    const until = Date.now() + 2000
+    while (bd.inputs.length < 3 && Date.now() < until) await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual(bd.inputs, [
+      { method: 'view.input', params: { type: 'mouse', action: 'down', x: 0.5, y: 0.5 }, viewer: true },
+      { method: 'view.input', params: { type: 'text', text: '你好' }, viewer: true },
+      { method: 'view.control', params: { take: false }, viewer: true },
+    ])
+    while (!events.some(e => e.event === 'control') && Date.now() < until) await new Promise(r => setTimeout(r, 20))
+    assert.deepEqual(events.find(e => e.event === 'control'), { event: 'control', by: 'agent' })
+    ws.close()
+
+    // Answered on the card instead, with a note; or skipped; "done" fits no other card.
+    const second = ask({ reason: '选一下座位' })
+    const card2 = (await client.event('card')).card
+    client.send({ type: 'card_response', cardId: card2.id, response: { action: 'allow' } })
+    assert.equal((await client.next(f => f.type === 'error')).code, 'bad_response')
+    client.send({ type: 'card_response', cardId: card2.id, response: { action: 'done', note: '选了靠窗的' } })
+    assert.deepEqual(await second, { cardId: card2.id, status: 'done', note: '选了靠窗的' })
+    const third = ask({ reason: '再登录一次' })
+    const card3 = (await client.event('card')).card
+    client.send({ type: 'card_response', cardId: card3.id, response: { action: 'cancel' } })
+    assert.deepEqual(await third, { cardId: card3.id, status: 'cancelled' })
+
+    // The runtime restarts: the waiting tool hears so.
+    const fourth = ask({ reason: 'x' })
+    const card4 = (await client.event('card')).card
+    gw.gateway.conversation['forgetRuntime']()
+    assert.deepEqual(await fourth, { cardId: card4.id, status: 'aborted' })
+
+    assert.equal((await fetch(`${gw.agentHttp}/v1/agent/browser-handoffs`, { method: 'POST', headers: { authorization: `Bearer ${AGENT_TOKEN}` }, body: JSON.stringify({}) })).status, 400)
+    assert.equal((await fetch(`${gw.agentHttp}/v1/agent/browser-handoffs`, { method: 'POST', body: '{"reason":"x"}' })).status, 401)
     client.close()
   } finally {
     await gw.stop()

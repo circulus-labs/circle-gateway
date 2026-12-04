@@ -242,7 +242,7 @@ connector 的测试用一个假的 Google：授权链接的参数、伪造或重
 | `PUT /v1/settings/credentials/:name`、`DELETE …` | 设置或删除一个 key：原样转给 agent 的凭证库，网关不保存、不记日志，只返回状态 |
 | `GET /v1/models` | agent 能用的供应商和模型（含价格、上下文长度、可选的推理强度） |
 | `GET/POST /v1/secrets`、`PUT/DELETE /v1/secrets/:id`、`POST /v1/cards/:id/credential` | 网站密钥、回答凭据卡片；只在 home 模式（`features` 里有 `secrets`） |
-| `WS /v1/browser` | agent 浏览器的实时画面；只在 home 模式 |
+| `WS /v1/browser` | agent 浏览器的实时画面，以及用户接管时的输入（功能 `browser-input`）；只在 home 模式 |
 | `GET /v1/papers`、`GET /v1/papers/:id/pdf`、`GET /v1/papers/documents/:kind/:name` | 文献库（只读）：论文列表、PDF、笔记和译文；agent 入口上用 `PUT` / `DELETE /v1/agent/papers/…` 写入，给 `@circle/dsh-papers` 插件用 |
 | `GET /v1/oauth/callback` | 提供方授权后浏览器跳回的页面 |
 | `WS /v1/client` | `hello` → `ready` + 补发事件，之后实时推送 `event` / `agent` / `reminder` / `reminder_deleted` / `settings` |

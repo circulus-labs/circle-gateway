@@ -123,7 +123,23 @@ export interface CredentialCard extends CardBase {
   toolCallId?: string
 }
 
-export type Card = QuestionCard | ApprovalCard | CredentialCard
+/**
+ * The agent asks the user to do something in its browser themselves (feature "browser-input"):
+ * log in past a captcha or a phone check, pick something only they can. The user opens the
+ * 浏览器 panel, takes the browser over, and answers `done` (or hands the browser back there,
+ * which answers it too); `cancel` skips it. The tool waits until then.
+ */
+export interface BrowserCard extends CardBase {
+  kind: 'browser'
+  /** What the agent needs done, in its words. */
+  reason: string
+  /** The page the browser is on, when the agent knows. */
+  url?: string
+  /** The tool call waiting for it. */
+  toolCallId?: string
+}
+
+export type Card = QuestionCard | ApprovalCard | CredentialCard | BrowserCard
 export type CardKind = Card['kind']
 
 export interface QuestionAnswer {
@@ -141,6 +157,8 @@ export type CardResponse =
   | { action: 'cancel' } // any card: dismiss without answering
   /** Credential cards, set by the server once the login reached browserd: the handle the agent got, never the values. */
   | { action: 'provided'; secretId: string; saved: boolean }
+  /** Browser cards: the user did it. `note`: anything they want to tell the agent. */
+  | { action: 'done'; note?: string }
 
 /**
  * - answered: someone answered it (on any device)
@@ -368,7 +386,7 @@ export interface InfoResponse {
  *   repeat (`repeat`); POST /v1/reminders/:id/run runs one now
  * - feeds: the 动态 feed the agent curates for the user (GET /v1/feeds …), the 动态 panel
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'e2e-pairing' | 'tasks' | 'feeds'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'e2e-pairing' | 'tasks' | 'feeds'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -1199,6 +1217,9 @@ export function parseCardResponse(value: unknown): CardResponse | { error: strin
     case 'reject':
     case 'cancel':
       return { action: value.action }
+    case 'done':
+      if (value.note !== undefined && (typeof value.note !== 'string' || value.note.length > 1000)) return { error: 'done.note must be text of at most 1000 characters' }
+      return value.note?.trim() ? { action: 'done', note: value.note.trim() } : { action: 'done' }
     case 'answer': {
       if (!Array.isArray(value.answers)) return { error: 'answer needs "answers"' }
       const answers: QuestionAnswer[] = []
@@ -1220,6 +1241,8 @@ export function parseCardResponse(value: unknown): CardResponse | { error: strin
 export function checkCardResponse(card: Card, response: CardResponse): string | undefined {
   if (response.action === 'cancel') return undefined
   if (card.kind === 'credential') return 'credential cards are answered with POST /v1/cards/:id/credential, or "cancel"'
+  if (card.kind === 'browser') return response.action === 'done' ? undefined : 'browser cards take "done" or "cancel"'
+  if (response.action === 'done') return '"done" answers browser cards only'
   if (response.action === 'provided') return '"provided" is set by the server'
   if (card.kind === 'approval') {
     return response.action === 'allow' || response.action === 'reject' ? undefined : 'approval cards take "allow", "reject" or "cancel"'
@@ -1317,4 +1340,36 @@ export type BrowserViewMessage =
   | { event: 'frame'; mime: string; data: string; url: string }
   /** No browser running right now. */
   | { event: 'idle' }
+  /** Who drives the browser (feature "browser-input"): sent on subscribe and whenever it changes. */
+  | { event: 'control'; by: 'user' | 'agent' }
+
+/**
+ * The user's input on the live view (feature "browser-input"). x and y are fractions (0..1) of
+ * the frame shown. Single characters are typed with `text`; `key` is for named keys and for
+ * shortcuts with ControlOrMeta (copy, select all…).
+ */
+export type BrowserInput =
+  | { type: 'mouse'; action: 'move' | 'down' | 'up' | 'wheel'; x: number; y: number; button?: 'left' | 'right' | 'middle'; clickCount?: number; dx?: number; dy?: number }
+  | { type: 'key'; action: 'press' | 'down' | 'up'; key: string; modifiers?: Array<'Shift' | 'Alt' | 'ControlOrMeta'> }
+  | { type: 'text'; text: string }
+  | { type: 'nav'; action: 'open' | 'back' | 'forward' | 'reload'; url?: string }
+
+/**
+ * WS /v1/browser, device to server (feature "browser-input"). Any input takes the browser over:
+ * the agent's page actions wait until the user hands it back (`control` with `take: false`, which
+ * also answers an open browser card), stops touching it for 3 minutes, or closes the view.
+ */
+export type BrowserClientMessage = { type: 'input'; input: BrowserInput } | { type: 'control'; take: boolean }
+
+/** POST /v1/agent/browser-handoffs (agent credential): asks the user to do something in the browser; answers when they are done. */
+export interface BrowserHandoffRequest {
+  reason: string
+  url?: string
+  toolCallId?: string
+}
+
+export type BrowserHandoffOutcome =
+  | { status: 'done'; note?: string } // the user says they did it
+  | { status: 'cancelled' } // the user skipped it
+  | { status: 'aborted' } // the agent stopped waiting, or the runtime restarted
 

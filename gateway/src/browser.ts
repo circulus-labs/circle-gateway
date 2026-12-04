@@ -41,8 +41,12 @@ export class BrowserdAdmin {
     })
   }
 
-  /** Streams the live view's events ({ event: 'frame' | 'idle', ... }) until the returned function is called. */
-  subscribe(onEvent: (event: Record<string, unknown>) => void, onEnd: () => void): () => void {
+  /**
+   * Streams the live view's events ({ event: 'frame' | 'idle' | 'control', ... }) until `stop`.
+   * `send` puts a request on the same connection (the user's input): browserd hands the browser
+   * back to the agent when this connection closes.
+   */
+  subscribe(onEvent: (event: Record<string, unknown>) => void, onEnd: () => void): { stop: () => void; send: (method: string, params: Record<string, unknown>) => void } {
     const socket: Socket = connect(this.socketPath)
     let buffer = ''
     socket.setEncoding('utf8')
@@ -63,6 +67,12 @@ export class BrowserdAdmin {
         }
       }
     })
-    return () => socket.destroy()
+    let next = 2
+    return {
+      stop: () => socket.destroy(),
+      send: (method, params) => {
+        if (socket.writable) socket.write(`${JSON.stringify({ id: next++, method, params })}\n`)
+      },
+    }
   }
 }
