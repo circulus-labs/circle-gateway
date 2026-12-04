@@ -1,4 +1,4 @@
-// Plugins: the user's switch and tool policies for the agent's Circle plugins (文献, 日程), kept by
+// Plugins: the user's switch and tool policies for the agent's Circle plugins (文献, 定时任务), kept by
 // the gateway and read by the plugins over the agent entry.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -19,6 +19,7 @@ test('plugins: listed with defaults that keep the old behaviour', async () => {
       [
         ['papers', true],
         ['reminders', true],
+        ['feeds', true],
       ],
     )
     for (const plugin of plugins) {

@@ -10,6 +10,7 @@ import {
   checkCardResponse,
   type AgentStatus,
   type Attachment,
+  type BackgroundTask,
   type Card,
   type CardResponse,
   type CredentialCard,
@@ -26,7 +27,20 @@ import { AgentHostErrors, AgentLink, RpcError, type JsonRpcId } from './agent-li
 import { parseModelRef } from './model-ref.js'
 import { SettingsError, type AgentCatalog, type ModelSettingsStore } from './settings.js'
 import type { NewEvent, OutboxItem, Store } from './store.js'
-import { approvalCard, dshResult, promptBlocks, questionCard, reminderPrompt, translateSessionEvent, type PendingTool, type PromptAttachment } from './translate.js'
+import {
+  approvalCard,
+  delegationDescription,
+  dshResult,
+  promptBlocks,
+  questionCard,
+  reminderPrompt,
+  SUBAGENT_TOOLS,
+  subagentResult,
+  taskPrompt,
+  translateSessionEvent,
+  type PendingTool,
+  type PromptAttachment,
+} from './translate.js'
 
 export interface ConversationOptions {
   store: Store
@@ -82,6 +96,10 @@ export class Conversation {
   /** Bumped whenever a new (re)initialization starts; stale ones stop early. */
   private readyGeneration = 0
   private readonly pendingTools = new Map<string, PendingTool>()
+  /** Descriptions of delegation calls (`subagent`) whose child has not started yet, oldest first. */
+  private readonly delegations: Array<string | undefined> = []
+  /** Subagents started from the main session that are still running, by child session id. */
+  private readonly background = new Map<string, BackgroundTask>()
   private flushing: Promise<void> | undefined
   private flushAgain = false
 
@@ -124,7 +142,8 @@ export class Conversation {
   status(): AgentStatus {
     const model = this.options.settings.get().model
     if (!this.agent.connected) return { state: 'offline', model }
-    const base = { model, ...(this.detail ? { detail: this.detail } : {}) }
+    const background = [...this.background.values()]
+    const base = { model, ...(this.detail ? { detail: this.detail } : {}), ...(background.length > 0 ? { background } : {}) }
     if (this.phase === 'ready') return { state: this.activity, ...base }
     return { state: this.phase, ...base }
   }
@@ -152,6 +171,10 @@ export class Conversation {
     if (this.activity === 'running') this.record({ kind: 'turn_end', outcome: 'aborted' })
     this.activity = 'idle'
     this.pendingTools.clear()
+    // Subagents live in the runtime process: they are gone with it.
+    for (const task of this.background.values()) this.record({ kind: 'subagent_finished', id: task.id, ...(task.description ? { description: task.description } : {}), outcome: 'aborted' })
+    this.background.clear()
+    this.delegations.length = 0
     for (const card of this.store.openCards()) {
       this.closeCard(card.card.id, 'aborted')
       if (card.card.kind === 'credential') this.settleCredential(card.card.id, { status: 'aborted' })
@@ -226,10 +249,32 @@ export class Conversation {
 
   private onAgentNotification(method: string, params: any): void {
     switch (method) {
-      case 'session.event':
-        if (params?.sessionId !== this.options.sessionId) return
-        for (const event of translateSessionEvent(params.event, this.pendingTools)) this.record(event)
+      case 'session.event': {
+        // A subagent's own session: not shown, but its tool calls are remembered so an approval
+        // card it asks for can show the call.
+        if (params?.sessionId !== this.options.sessionId) return void translateSessionEvent(params?.event, this.pendingTools)
+        const event = params.event
+        if (event?.type === 'tool/call' && SUBAGENT_TOOLS.has(String(event.data?.name))) this.delegations.push(delegationDescription(event.data?.arguments))
+        for (const translated of translateSessionEvent(event, this.pendingTools)) this.record(translated)
         return
+      }
+      case 'subagent.started': {
+        if (params?.parentSessionId !== this.options.sessionId || typeof params.childSessionId !== 'string') return
+        const description = this.delegations.shift()
+        const task: BackgroundTask = { id: params.childSessionId, ...(description ? { description } : {}), startedAt: Date.now() }
+        this.background.set(task.id, task)
+        this.record({ kind: 'subagent_started', id: task.id, ...(description ? { description } : {}) })
+        this.broadcastStatus()
+        return
+      }
+      case 'subagent.finished': {
+        if (params?.parentSessionId !== this.options.sessionId || typeof params.childSessionId !== 'string') return
+        const task = this.background.get(params.childSessionId)
+        this.background.delete(params.childSessionId)
+        this.record({ kind: 'subagent_finished', id: params.childSessionId, ...(task?.description ? { description: task.description } : {}), ...subagentResult(params) })
+        this.broadcastStatus()
+        return
+      }
       case 'session.status':
         if (params?.sessionId !== this.options.sessionId) return
         this.activity = params.status === 'running' ? 'running' : 'idle'
@@ -266,7 +311,7 @@ export class Conversation {
         })
         return
       default:
-        return // subagent.*, session.query.completed: not shown yet
+        return // session.query.completed: not shown
     }
   }
 
@@ -597,12 +642,15 @@ export class Conversation {
   // ------------------------------------------------------------------ reminders
 
   /**
-   * A timed reminder came due: record it for every device and hand it to the agent through the
-   * outbox (so it waits there while the agent is away), which tells the user in its own words.
+   * A timed reminder came due (or the user started a scheduled task by hand, `manual`): record it
+   * for every device and hand it to the agent through the outbox (so it waits there while the agent
+   * is away). A reminder is told to the user in the agent's own words; a task is run in the
+   * background and reported.
    */
-  remind(reminder: Reminder, now = Date.now()): void {
+  remind(reminder: Reminder, now = Date.now(), manual = false): void {
     const event = this.record({ kind: 'reminder_due', reminder })
-    this.store.enqueuePrompt({ clientId: `reminder:${reminder.id}:${reminder.dueAt ?? now}`, text: reminderPrompt(reminder, now), seq: event.seq, attachments: [] })
+    const text = reminder.task ? taskPrompt(reminder, now, manual) : reminderPrompt(reminder, now)
+    this.store.enqueuePrompt({ clientId: `reminder:${reminder.id}:${reminder.firedAt ?? reminder.dueAt ?? now}`, text, seq: event.seq, attachments: [] })
     void this.flushOutbox()
   }
 

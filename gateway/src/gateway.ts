@@ -6,7 +6,8 @@
 //                             GET /v1/plugins · PUT /v1/plugins/:id (on / off) · PUT /v1/plugins/:id/tools/:tool
 //                             PUT/DELETE /v1/plugins/:id/keys/:name (relayed to the agent's credential store)
 //                             POST /v1/attachments · GET /v1/attachments/:id
-//                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
+//                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id · POST /v1/reminders/:id/run
+//                             GET /v1/feeds · PATCH /v1/feeds/:id · GET /v1/feeds/:id/image · POST /v1/feeds/refresh
 //                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
 //                             GET /v1/papers · GET /v1/papers/:id/pdf · GET /v1/papers/documents/:kind/:name
 //                             GET/POST /v1/secrets · PUT/DELETE /v1/secrets/:id · POST /v1/cards/:id/credential
@@ -21,6 +22,8 @@
 //                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
 //                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
 //                             POST /v1/agent/credential-requests (answers once the user has)
+//                             GET/POST /v1/agent/feeds · PUT /v1/agent/feeds/:id/image · GET/PUT /v1/agent/feeds/state
+//                             GET /v1/agent/history (the conversation's words, for the user profile)
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -29,6 +32,7 @@ import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
   ATTACHMENT_SIZE_LIMIT,
+  FEED_IMAGE_LIMIT,
   IMAGE_MIME_TYPES,
   PAPER_DOCUMENT_KINDS,
   PAPER_DOCUMENT_LIMIT,
@@ -45,6 +49,8 @@ import {
   parseReminderInput,
   parseSettingsPatch,
   type CredentialRequest,
+  type AgentHistoryResponse,
+  type FeedsResponse,
   type SettingsResponse,
   type PaperDocumentKind,
   type PapersResponse,
@@ -71,8 +77,10 @@ import { AgentCloseCodes } from './agent-link.js'
 import { BrowserdAdmin, BrowserdError } from './browser.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
 import { Conversation, type ClientPeer } from './conversation.js'
+import { FeedError, Feeds, parseFeedStatePatch } from './feeds.js'
+import { parseModelRef } from './model-ref.js'
 import { PluginError, Plugins } from './plugins.js'
-import { ReminderNotFound, Reminders } from './reminders.js'
+import { ReminderInvalid, ReminderNotFound, Reminders } from './reminders.js'
 import { ModelSettingsStore, SettingsError } from './settings.js'
 import { hashSecret, Store } from './store.js'
 
@@ -97,6 +105,8 @@ export interface GatewayOptions {
    */
   publicUrl?: string
   keepaliveMs?: number
+  /** Start a feed that never had anything with Circle's welcome notes (feeds.ts); default true. */
+  feedWelcome?: boolean
   /**
    * browserd's admin socket (home mode in the agent container): turns on the "secrets" and
    * "browser" features, i.e. /v1/secrets and the live view at WS /v1/browser.
@@ -124,6 +134,7 @@ export class Gateway {
   readonly connectors: Connectors
   readonly plugins: Plugins
   readonly reminders: Reminders
+  readonly feeds: Feeds
   readonly settings: ModelSettingsStore
   private readonly store: Store
   private readonly log: (line: string) => void
@@ -154,8 +165,10 @@ export class Gateway {
       store: options.store,
       log: this.log,
       onChange: (reminder, deleted) => this.conversation.broadcast(deleted ? { type: 'reminder_deleted', id: reminder.id } : { type: 'reminder', reminder }),
-      onDue: reminder => this.conversation.remind(reminder),
+      onDue: (reminder, manual) => this.conversation.remind(reminder, Date.now(), manual),
     })
+    this.feeds = new Feeds(options.store, () => this.conversation.broadcast({ type: 'feeds_changed' }))
+    if (options.feedWelcome !== false) this.feeds.welcome()
     this.clientWss = new WebSocketServer({
       noServer: true,
       maxPayload: 4 * 1024 * 1024,
@@ -230,7 +243,66 @@ export class Gateway {
     if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
     if (route.startsWith(`${req.method} /v1/agent/papers/`)) return this.onAgentPapers(req, res, route)
     if (route.startsWith(`${req.method} /v1/agent/credential-requests`)) return this.onCredentialRequest(req, res, route)
+    if (route.startsWith(`${req.method} /v1/agent/feeds`)) return this.onAgentFeeds(req, res, route)
+    if (route === 'GET /v1/agent/history') return this.onAgentHistory(req, res)
     json(res, 404, { error: 'not found' })
+  }
+
+  /** The agent's side of the 动态 feed: post items and their images, read recent ones, report its work. */
+  private async onAgentFeeds(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    try {
+      if (route === 'GET /v1/agent/feeds/state') {
+        const settings = this.settings.get()
+        const ref = parseModelRef(settings.model)
+        return json(res, 200, this.feeds.agentState({ provider: ref.provider, model: ref.model, ...(settings.reasoning ? { reasoning: settings.reasoning } : {}) }))
+      }
+      if (route === 'PUT /v1/agent/feeds/state') {
+        const patch = parseFeedStatePatch(await readJson(req, MAX_BODY))
+        if ('error' in patch) return json(res, 400, { error: 'invalid', message: patch.error })
+        return json(res, 200, this.feeds.report(patch))
+      }
+      if (route === 'GET /v1/agent/feeds') {
+        const url = new URL(req.url ?? '/', 'http://gateway')
+        const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 100) || 100, 1), 500)
+        return json(res, 200, { items: this.store.recentFeedItems(limit) })
+      }
+      if (route === 'POST /v1/agent/feeds') return json(res, 200, this.feeds.post(await readJson(req, 512 * 1024)))
+      const image = /^PUT \/v1\/agent\/feeds\/(feed_[\w-]+)\/image$/.exec(route)
+      if (image) {
+        const data = await readBytes(req, FEED_IMAGE_LIMIT)
+        const type = imageType(data)
+        if (!type) return json(res, 400, { error: 'invalid', message: 'not a PNG, JPEG, GIF or WebP image' })
+        return json(res, 200, this.feeds.putImage(image[1]!, data, type, imageSize(data, type)))
+      }
+      return json(res, 404, { error: 'not found' })
+    } catch (error) {
+      if (error instanceof FeedError) return json(res, error.status, { error: error.code, message: error.message })
+      if ((error as Error).message === 'body too large') return json(res, 413, { error: 'too_large', message: 'the body is too large' })
+      throw error
+    }
+  }
+
+  /** The words of the conversation (user and assistant messages, no tools or files), for the profile the feed is picked by. */
+  private onAgentHistory(req: IncomingMessage, res: ServerResponse): void {
+    const url = new URL(req.url ?? '/', 'http://gateway')
+    const since = Number(url.searchParams.get('since') ?? 0)
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 200), 1), 1000)
+    if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit)) return json(res, 400, { error: 'invalid', message: 'since and limit must be integers' })
+    const messages: AgentHistoryResponse['messages'] = []
+    let cursor = since
+    // Walk forward in pages until enough messages are found (tool events are most of the log).
+    while (messages.length < limit) {
+      const page = this.store.eventsSince(cursor, 1000)
+      if (page.length === 0) break
+      for (const event of page) {
+        if (event.kind === 'user_message' && event.text.trim()) messages.push({ seq: event.seq, time: event.time, role: 'user', text: event.text })
+        if (event.kind === 'assistant_message') messages.push({ seq: event.seq, time: event.time, role: 'assistant', text: event.text })
+        if (messages.length >= limit) break
+      }
+      cursor = page[page.length - 1]!.seq
+    }
+    const body: AgentHistoryResponse = { messages, latestSeq: this.store.latestSeq() }
+    json(res, 200, body)
   }
 
   /**
@@ -452,7 +524,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
+        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
       }
       const relay = this.options.e2e?.relay?.()
       if (relay) info.relay = relay
@@ -535,6 +607,7 @@ export class Gateway {
     const credentialAnswer = /^POST \/v1\/cards\/(card_[\w-]+)\/credential$/.exec(route)
     if (credentialAnswer) return this.onCredentialAnswer(req, res, credentialAnswer[1]!, deviceId)
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
+    if (route.startsWith(`${req.method} /v1/feeds`)) return this.onFeeds(req, res, url, route)
     if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
     if (route === 'GET /v1/papers') {
       const body: PapersResponse = { papers: this.store.listPapers(), documents: this.store.listPaperDocuments() }
@@ -708,11 +781,60 @@ export class Gateway {
     return { ...settings, ...(credentials ? { credentials } : {}), agent: this.conversation.agentSettingsInfo(), ...(lastError ? { lastError } : {}) }
   }
 
+  /** The 动态 feed for devices: read, like or hide, the images, and asking the agent for new items. */
+  private async onFeeds(req: IncomingMessage, res: ServerResponse, url: URL, route: string): Promise<void> {
+    try {
+      if (route === 'GET /v1/feeds') {
+        const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 40) || 40, 1), 200)
+        const beforeParam = url.searchParams.get('before')
+        const before = beforeParam === null ? undefined : Number(beforeParam)
+        if (before !== undefined && !Number.isSafeInteger(before)) return json(res, 400, { error: 'invalid', message: 'before must be epoch milliseconds' })
+        const body: FeedsResponse = { ...this.feeds.list(limit, before), state: this.feeds.state() }
+        return json(res, 200, body)
+      }
+      if (route === 'POST /v1/feeds/refresh') return json(res, 200, this.feeds.requestRefresh())
+      const image = /^GET \/v1\/feeds\/(feed_[\w-]+)\/image$/.exec(route)
+      if (image) {
+        const found = this.feeds.image(image[1]!)
+        if (!found) return json(res, 404, { error: 'not_found', message: 'this item has no image' })
+        res.writeHead(200, {
+          'content-type': found.mimeType,
+          'content-length': String(found.data.length),
+          'content-security-policy': 'sandbox',
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'private, max-age=31536000, immutable',
+        })
+        return void res.end(found.data)
+      }
+      const one = /^PATCH \/v1\/feeds\/(feed_[\w-]+)$/.exec(route)
+      if (one) {
+        const body = (await readJson(req, MAX_BODY)) as Record<string, unknown> | undefined
+        if (!body || typeof body !== 'object') return json(res, 400, { error: 'invalid', message: 'send a JSON object' })
+        for (const key of ['liked', 'hidden'] as const) if (body[key] !== undefined && typeof body[key] !== 'boolean') return json(res, 400, { error: 'invalid', message: `${key} must be true or false` })
+        return json(res, 200, this.feeds.patch(one[1]!, { ...(body.liked !== undefined ? { liked: body.liked as boolean } : {}), ...(body.hidden !== undefined ? { hidden: body.hidden as boolean } : {}) }))
+      }
+      return json(res, 404, { error: 'not found' })
+    } catch (error) {
+      if (error instanceof FeedError) return json(res, error.status, { error: error.code, message: error.message })
+      throw error
+    }
+  }
+
   /** The reminders API, shared by devices (`user`) and the agent; `route` is `METHOD /v1/reminders…`. */
   private async onReminders(req: IncomingMessage, res: ServerResponse, route: string, by: Reminder['createdBy']): Promise<void> {
     if (route === 'GET /v1/reminders') {
       const body: RemindersResponse = { reminders: this.reminders.list() }
       return json(res, 200, body)
+    }
+    const run = /^POST \/v1\/reminders\/(rem_[\w-]+)\/run$/.exec(route)
+    if (run) {
+      try {
+        return json(res, 200, this.reminders.run(run[1]!))
+      } catch (error) {
+        if (error instanceof ReminderNotFound) return json(res, 404, { error: 'not_found', message: error.message })
+        if (error instanceof ReminderInvalid) return json(res, 400, { error: 'invalid', message: error.message })
+        throw error
+      }
     }
     const one = /^(PATCH|DELETE) \/v1\/reminders\/(rem_[\w-]+)$/.exec(route)
     if (route !== 'POST /v1/reminders' && !one) return json(res, 404, { error: 'not found' })
@@ -733,6 +855,7 @@ export class Gateway {
       return json(res, 201, this.reminders.create(input, by))
     } catch (error) {
       if (error instanceof ReminderNotFound) return json(res, 404, { error: 'not_found', message: error.message })
+      if (error instanceof ReminderInvalid) return json(res, 400, { error: 'invalid', message: error.message })
       throw error
     }
   }
@@ -960,6 +1083,37 @@ function imageType(data: Buffer): (typeof IMAGE_MIME_TYPES)[number] | undefined 
   if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
   if (data.length >= 6 && /^GIF8[79]a$/.test(data.subarray(0, 6).toString('latin1'))) return 'image/gif'
   if (data.length >= 12 && data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp'
+  return undefined
+}
+
+/** Width and height from the image header, when it is easy to read; the client keeps tiles from jumping with it. */
+export function imageSize(data: Buffer, type: string): { width: number; height: number } | undefined {
+  try {
+    if (type === 'image/png' && data.length >= 24) return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) }
+    if (type === 'image/gif' && data.length >= 10) return { width: data.readUInt16LE(6), height: data.readUInt16LE(8) }
+    if (type === 'image/webp' && data.length >= 30) {
+      const chunk = data.subarray(12, 16).toString('latin1')
+      if (chunk === 'VP8 ') return { width: data.readUInt16LE(26) & 0x3fff, height: data.readUInt16LE(28) & 0x3fff }
+      if (chunk === 'VP8L') {
+        const bits = data.readUInt32LE(21)
+        return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 }
+      }
+      if (chunk === 'VP8X') return { width: data.readUIntLE(24, 3) + 1, height: data.readUIntLE(27, 3) + 1 }
+    }
+    if (type === 'image/jpeg') {
+      let i = 2
+      while (i + 9 < data.length) {
+        if (data[i] !== 0xff) return undefined
+        const marker = data[i + 1]!
+        const length = data.readUInt16BE(i + 2)
+        // Start-of-frame markers carry the size (not DHT 0xc4, JPG 0xc8, DAC 0xcc).
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return { width: data.readUInt16BE(i + 7), height: data.readUInt16BE(i + 5) }
+        i += 2 + length
+      }
+    }
+  } catch {
+    // a truncated header: no size
+  }
   return undefined
 }
 
