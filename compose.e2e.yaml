@@ -46,7 +46,13 @@ services:
       CIRCLE_RELAY_PUBLIC_URL: ${CIRCLE_RELAY_PUBLIC_URL:-http://127.0.0.1:8090}
       GATEWAY_CONFIG_FILE: /run/circle-config/config.json
       CIRCLE_AGENT_HOST: 127.0.0.1   # /healthz for the image's healthcheck only
+      # Optional, as in compose.yaml: a server-wide Google OAuth client (Desktop app type) for the
+      # Gmail connector; without it each user imports their own in the app. Either way the desktop
+      # app catches Google's redirect on its own loopback and passes it to the agent through the
+      # encrypted tunnel, so the relay never sees the code or the tokens.
+      GATEWAY_GOOGLE_OAUTH_CLIENT_FILE: /run/circle-secrets/google-oauth-client.json
     volumes:
+      - ./secrets:/run/circle-secrets:ro
       - agent-data:/data
       - agent-workspace:/workspace
       - agent-keys:/keys   # seals the stored logins; do not back it up together with agent-data

@@ -245,6 +245,7 @@ connector 的测试用一个假的 Google：授权链接的参数、伪造或重
 | `WS /v1/browser` | agent 浏览器的实时画面，以及用户接管时的输入（功能 `browser-input`）；只在 home 模式 |
 | `GET /v1/papers`、`GET /v1/papers/:id/pdf`、`GET /v1/papers/documents/:kind/:name` | 文献库（只读）：论文列表、PDF、笔记和译文；agent 入口上用 `PUT` / `DELETE /v1/agent/papers/…` 写入，给 `@circle/dsh-papers` 插件用 |
 | `GET /v1/oauth/callback` | 提供方授权后浏览器跳回的页面 |
+| `POST /v1/connectors/:id/connect` 带 `{ redirectUri }` | 端到端连接时，Google 跳回设备本机（只接受 `http://127.0.0.1:<端口>/…` 这类地址），设备再把跳转地址交给 `POST /v1/connectors/:id/finish`，和手动粘贴走同一个接口 |
 | `WS /v1/client` | `hello` → `ready` + 补发事件，之后实时推送 `event` / `agent` / `reminder` / `reminder_deleted` / `settings` |
 
 ## 环境变量
