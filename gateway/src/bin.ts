@@ -16,7 +16,8 @@
 //   GATEWAY_CONFIG_FILE                    config.json: settings and provider keys for install (see settings.ts)
 //   CIRCLE_WORKSPACE (/workspace)  CIRCLE_SESSION (main)
 //   GATEWAY_SETUP_CODE_TTL_HOURS (24)
-//   GATEWAY_GOOGLE_OAUTH_CLIENT_FILE       OAuth client JSON from Google Cloud Console (enables Gmail)
+//   GATEWAY_GOOGLE_OAUTH_CLIENT_FILE       OAuth client JSON from Google Cloud Console (enables Gmail for
+//                                          every user; without it each user imports their own from Settings)
 //   GATEWAY_SECRET_KEY_FILE (<data>/secret.key)  key sealing connector grants; generated when missing
 //   GATEWAY_PUBLIC_URL                     base URL browsers reach the client entry at (OAuth redirects)
 //
@@ -113,7 +114,7 @@ if (googleFile && existsSync(googleFile)) {
     process.exit(1)
   }
 }
-const connectors = new Connectors({ store, key: loadSecretKey(env.GATEWAY_SECRET_KEY_FILE ?? join(dataDir, 'secret.key')), ...(google ? { google } : {}), log })
+const connectors = new Connectors({ store, key: loadSecretKey(env.GATEWAY_SECRET_KEY_FILE ?? join(dataDir, 'secret.key')), ...(google ? { google } : {}), googleClientFile: join(dataDir, 'google-oauth-client.json'), log })
 
 // Home mode's end-to-end endpoint, started once the gateway is up.
 let endpoint: Endpoint | undefined
@@ -149,7 +150,7 @@ const urls = await gateway.start()
 const relayUrl = env.CIRCLE_RELAY_URL?.trim() || undefined
 log(`circle-gateway ${version}, ${relayUrl ? 'home mode (devices through the relay, end-to-end encrypted)' : 'single-user mode'}, server ${store.serverId()}, model ${model}`)
 log(`client entry ${urls.client} (WS /v1/client), agent entry ${urls.agent} (WS /v1/agent)`)
-log(google ? `Google connectors on (OAuth client type "${google.type}")` : 'Google connectors off: no GATEWAY_GOOGLE_OAUTH_CLIENT_FILE')
+log(google ? `Google connectors on (OAuth client type "${google.type}")` : 'Google connectors: no server OAuth client; users import their own')
 if (relayUrl) {
   if (!/^wss?:\/\//.test(relayUrl)) {
     console.error('[gateway] CIRCLE_RELAY_URL must start with ws:// or wss://')

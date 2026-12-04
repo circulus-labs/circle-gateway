@@ -19,6 +19,7 @@ import {
   type ErrorCode,
   type CredentialStatus,
   type ModelSettings,
+  type MailAlert,
   type Reminder,
   type ServerMessage,
   PROTOCOL_VERSION,
@@ -33,6 +34,7 @@ import {
   dshResult,
   promptBlocks,
   questionCard,
+  mailPrompt,
   reminderPrompt,
   SUBAGENT_TOOLS,
   subagentResult,
@@ -651,6 +653,16 @@ export class Conversation {
     const event = this.record({ kind: 'reminder_due', reminder })
     const text = reminder.task ? taskPrompt(reminder, now, manual) : reminderPrompt(reminder, now)
     this.store.enqueuePrompt({ clientId: `reminder:${reminder.id}:${reminder.firedAt ?? reminder.dueAt ?? now}`, text, seq: event.seq, attachments: [] })
+    void this.flushOutbox()
+  }
+
+  /**
+   * The mail watch found mail worth the user's attention: record it for every device and hand it
+   * to the agent like a reminder, to tell the user in its own words.
+   */
+  mailAlert(connector: string, alerts: MailAlert[], now = Date.now()): void {
+    const event = this.record({ kind: 'mail_alert', connector, alerts })
+    this.store.enqueuePrompt({ clientId: `mail:${connector}:${event.seq}`, text: mailPrompt(alerts, now), seq: event.seq, attachments: [] })
     void this.flushOutbox()
   }
 

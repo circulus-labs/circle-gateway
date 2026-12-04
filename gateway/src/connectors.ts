@@ -3,9 +3,20 @@
 // process (refresh tokens sealed in SQLite). The agent container never gets them; a tool asks for
 // a short-lived access token over the agent entry when it needs one, and keeps it in memory only.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import type { ConnectorInfo, ConnectorTool, ToolPolicy } from '@circle/protocol'
+import {
+  MAIL_ALERT_LIMIT,
+  MAIL_WATCH_DEFAULT_MINUTES,
+  MAIL_WATCH_MAX_MINUTES,
+  MAIL_WATCH_MIN_MINUTES,
+  type ConnectorInfo,
+  type ConnectorTool,
+  type MailAlert,
+  type MailWatch,
+  type OAuthClientInfo,
+  type ToolPolicy,
+} from '@circle/protocol'
 import type { Store } from './store.js'
 
 /** An OAuth client as downloaded from Google Cloud Console ("installed" = Desktop app). */
@@ -13,6 +24,7 @@ export interface OAuthClient {
   clientId: string
   clientSecret: string
   type: 'installed' | 'web'
+  projectId?: string
 }
 
 export interface GoogleEndpoints {
@@ -46,6 +58,8 @@ interface CatalogEntry {
   /** Scopes a new grant asks for; a stored grant missing any of them is `outdated`. */
   scopes: string[]
   tools: CatalogTool[]
+  /** The agent can watch it for new mail on its own (MailWatch). */
+  watch?: boolean
   /** Finds the account a fresh grant acts as (shown to the user, given to the agent). */
   account(accessToken: string, http: Http): Promise<string>
 }
@@ -60,6 +74,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     provider: 'google',
     // gmail.modify covers reading, drafts, sending, labels and trash (not permanent deletion).
     scopes: ['https://www.googleapis.com/auth/gmail.modify'],
+    watch: true,
     tools: [
       { name: 'gmail_search', title: '搜索邮件', description: '按发件人、主题、日期等条件找邮件', access: 'read', defaultPolicy: 'allow' },
       { name: 'gmail_read', title: '读取邮件', description: '打开一封邮件或整个会话，看正文和附件名', access: 'read', defaultPolicy: 'allow' },
@@ -92,12 +107,26 @@ export class ConnectorError extends Error {
 
 /** Reads the client JSON Google Cloud Console hands out ({"installed": {...}} or {"web": {...}}). */
 export function loadOAuthClient(file: string): OAuthClient {
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { client_id?: string; client_secret?: string }>
+  const client = parseOAuthClient(JSON.parse(readFileSync(file, 'utf8')))
+  if (!client) throw new Error(`${file} is not an OAuth client file from Google Cloud Console`)
+  return client
+}
+
+/** The client in a parsed Google Cloud Console file, or undefined when it holds none. */
+export function parseOAuthClient(parsed: unknown): OAuthClient | undefined {
+  if (!parsed || typeof parsed !== 'object') return undefined
   for (const type of ['installed', 'web'] as const) {
-    const entry = parsed[type]
-    if (entry?.client_id && entry.client_secret) return { clientId: entry.client_id, clientSecret: entry.client_secret, type }
+    const entry = (parsed as Record<string, { client_id?: unknown; client_secret?: unknown; project_id?: unknown } | undefined>)[type]
+    if (typeof entry?.client_id === 'string' && entry.client_id && typeof entry.client_secret === 'string' && entry.client_secret) {
+      return {
+        clientId: entry.client_id,
+        clientSecret: entry.client_secret,
+        type,
+        ...(typeof entry.project_id === 'string' && entry.project_id ? { projectId: entry.project_id } : {}),
+      }
+    }
   }
-  throw new Error(`${file} is not an OAuth client file from Google Cloud Console`)
+  return undefined
 }
 
 /** The key that seals stored grants; created (32 random bytes, mode 600) when missing. */
@@ -134,8 +163,13 @@ export function unseal(key: Buffer, sealed: string, aad: string): string {
 export interface ConnectorsOptions {
   store: Store
   key: Buffer
-  /** Google OAuth client; without it Google connectors show as unavailable. */
+  /** Google OAuth client set by the server's operator; without one Google connectors show as unavailable. */
   google?: OAuthClient
+  /**
+   * Where a Google OAuth client the user imports is kept (mode 600). Circle has no shared Google
+   * app: each user brings their own. An imported client takes precedence over `google`.
+   */
+  googleClientFile?: string
   endpoints?: Partial<GoogleEndpoints>
   fetch?: Http
   now?: () => number
@@ -168,7 +202,10 @@ const TOKEN_MARGIN_MS = 5 * 60_000
 export class Connectors {
   private readonly store: Store
   private readonly key: Buffer
-  private readonly google: OAuthClient | undefined
+  /** The operator's client (`google`), used when the user has imported none. */
+  private readonly serverGoogle: OAuthClient | undefined
+  private imported: OAuthClient | undefined
+  private readonly googleClientFile: string | undefined
   private readonly endpoints: GoogleEndpoints
   private readonly http: Http
   private readonly now: () => number
@@ -181,11 +218,19 @@ export class Connectors {
   constructor(options: ConnectorsOptions) {
     this.store = options.store
     this.key = options.key
-    this.google = options.google
+    this.serverGoogle = options.google
+    this.googleClientFile = options.googleClientFile
     this.endpoints = { ...GOOGLE, ...options.endpoints }
     this.http = options.fetch ?? ((url, init) => fetch(url, init))
     this.now = options.now ?? Date.now
     this.log = options.log ?? (() => {})
+    if (this.googleClientFile && existsSync(this.googleClientFile)) {
+      try {
+        this.imported = loadOAuthClient(this.googleClientFile)
+      } catch (error) {
+        this.log(`imported Google OAuth client unreadable, ignored: ${(error as Error).message}`)
+      }
+    }
   }
 
   list(): ConnectorInfo[] {
@@ -212,12 +257,85 @@ export class Connectors {
       description: entry.description,
       provider: entry.provider,
       available: this.google !== undefined,
+      ...(this.google ? { oauthClient: this.clientInfo() } : {}),
       status: row ? row.status : 'disconnected',
       ...(row?.account ? { account: row.account } : {}),
       ...(row ? { connectedAt: row.connectedAt } : {}),
       ...(outdated ? { outdated: true } : {}),
+      ...(entry.watch ? { watch: this.watchOf(entry.id) } : {}),
       tools: this.tools(entry),
     }
+  }
+
+  // ---------------------------------------------------------------- mail watch
+
+  private watchOf(id: string): MailWatch {
+    let stored: Partial<MailWatch> = {}
+    try {
+      stored = JSON.parse(this.store.getMeta(`connector.watch.${id}`) ?? '{}') as Partial<MailWatch>
+    } catch {
+      // a broken row means the defaults
+    }
+    return {
+      enabled: stored.enabled ?? true,
+      everyMinutes: stored.everyMinutes ?? MAIL_WATCH_DEFAULT_MINUTES,
+      ...(stored.lastCheckAt ? { lastCheckAt: stored.lastCheckAt } : {}),
+      ...(stored.lastAlertAt ? { lastAlertAt: stored.lastAlertAt } : {}),
+      ...(stored.lastError ? { lastError: stored.lastError } : {}),
+    }
+  }
+
+  private saveWatch(id: string, watch: MailWatch): void {
+    this.store.setMeta(`connector.watch.${id}`, JSON.stringify(watch))
+  }
+
+  private watchable(id: string): CatalogEntry {
+    const entry = this.entry(id)
+    if (!entry.watch) throw new ConnectorError('invalid', `${entry.name} 不能主动查看新邮件。`)
+    return entry
+  }
+
+  /** Turns the watch on or off, or changes how often it checks; answers the connector's info. */
+  setWatch(id: string, body: unknown): ConnectorInfo {
+    const entry = this.watchable(id)
+    const input = (body && typeof body === 'object' ? body : {}) as { enabled?: unknown; everyMinutes?: unknown }
+    const watch = this.watchOf(id)
+    if (input.enabled !== undefined) {
+      if (typeof input.enabled !== 'boolean') throw new ConnectorError('invalid', 'enabled 要是 true 或 false。')
+      watch.enabled = input.enabled
+    }
+    if (input.everyMinutes !== undefined) {
+      const minutes = input.everyMinutes
+      if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < MAIL_WATCH_MIN_MINUTES || minutes > MAIL_WATCH_MAX_MINUTES) {
+        throw new ConnectorError('invalid', `间隔要在 ${MAIL_WATCH_MIN_MINUTES} 到 ${MAIL_WATCH_MAX_MINUTES} 分钟之间。`)
+      }
+      watch.everyMinutes = minutes
+    }
+    this.saveWatch(id, watch)
+    this.log(`connector ${id}: watch ${watch.enabled ? `every ${watch.everyMinutes} min` : 'off'}`)
+    return this.info(entry)
+  }
+
+  /**
+   * The agent's report of one watch check. Answers the alerts worth handing on (checked and cut
+   * to size); none when the check failed, found nothing, or the watch was turned off meanwhile.
+   */
+  reportCheck(id: string, body: unknown): MailAlert[] {
+    this.watchable(id)
+    const input = (body && typeof body === 'object' ? body : {}) as { error?: unknown; alerts?: unknown }
+    const now = this.now()
+    const watch = this.watchOf(id)
+    watch.lastCheckAt = now
+    if (typeof input.error === 'string' && input.error) {
+      watch.lastError = { message: input.error.slice(0, 300), at: now }
+      this.saveWatch(id, watch)
+      return []
+    }
+    delete watch.lastError
+    const alerts = (Array.isArray(input.alerts) ? input.alerts : []).map(parseMailAlert).filter((a): a is MailAlert => a !== undefined).slice(0, MAIL_ALERT_LIMIT)
+    if (alerts.length && watch.enabled) watch.lastAlertAt = now
+    this.saveWatch(id, watch)
+    return watch.enabled ? alerts : []
   }
 
   private tools(entry: CatalogEntry): ConnectorTool[] {
@@ -226,6 +344,81 @@ export class Connectors {
       const stored = chosen.get(tool.name) as ToolPolicy | undefined
       return { ...tool, policy: stored && POLICIES.includes(stored) ? stored : tool.defaultPolicy }
     })
+  }
+
+  private get google(): OAuthClient | undefined {
+    return this.imported ?? this.serverGoogle
+  }
+
+  private clientInfo(): OAuthClientInfo | undefined {
+    const client = this.google
+    if (!client) return undefined
+    return {
+      clientId: client.clientId,
+      ...(client.projectId ? { projectId: client.projectId } : {}),
+      source: this.imported ? 'imported' : 'server',
+    }
+  }
+
+  /**
+   * Imports the user's own OAuth client (the JSON file Google Cloud Console downloads) for the
+   * connector's provider. Grants made with another client stop working, so they are disconnected.
+   */
+  async importClient(id: string, file: unknown): Promise<ConnectorInfo> {
+    const entry = this.entry(id)
+    if (!this.googleClientFile) throw new ConnectorError('unavailable', '这台服务器不能导入 OAuth 客户端。')
+    const client = parseOAuthClient(file)
+    if (!client) {
+      throw new ConnectorError('invalid', '这不是 Google Cloud 下载的 OAuth 客户端文件。在「凭据」页面创建 OAuth 客户端 ID 后，点「下载 JSON」得到的才是。')
+    }
+    if (client.type !== 'installed') {
+      throw new ConnectorError('invalid', '这是「Web 应用」类型的客户端。请重新创建一个，应用类型选「桌面应用」（Desktop app）。')
+    }
+    if (!/^[\w.-]+\.apps\.googleusercontent\.com$/.test(client.clientId)) {
+      throw new ConnectorError('invalid', '文件里的 client_id 不像 Google 的 OAuth 客户端 ID。')
+    }
+    if (this.google?.clientId !== client.clientId) await this.disconnectProvider(entry.provider)
+    mkdirSync(dirname(this.googleClientFile), { recursive: true })
+    const tmp = `${this.googleClientFile}.tmp`
+    const stored = { installed: { client_id: client.clientId, client_secret: client.clientSecret, ...(client.projectId ? { project_id: client.projectId } : {}) } }
+    writeFileSync(tmp, `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600 })
+    renameSync(tmp, this.googleClientFile)
+    this.imported = client
+    this.log(`Google OAuth client imported (${client.projectId ?? client.clientId})`)
+    return this.info(entry)
+  }
+
+  /** Forgets the imported OAuth client and disconnects the grants made with it. */
+  async removeClient(id: string): Promise<ConnectorInfo> {
+    const entry = this.entry(id)
+    if (!this.imported) throw new ConnectorError('not_connected', '没有导入过 OAuth 客户端。')
+    await this.disconnectProvider(entry.provider)
+    if (this.googleClientFile) rmSync(this.googleClientFile, { force: true })
+    this.imported = undefined
+    this.pending.clear()
+    this.log('imported Google OAuth client removed')
+    return this.info(entry)
+  }
+
+  private async disconnectProvider(provider: CatalogEntry['provider']): Promise<void> {
+    for (const other of CATALOG) if (other.provider === provider) await this.disconnect(other.id)
+  }
+
+  /**
+   * Finishes authorization from the address the browser ended up on, pasted by the user when
+   * the browser could not reach the callback (it runs on another machine than this server).
+   */
+  finishFromUrl(pasted: unknown): Promise<{ name: string; account: string }> {
+    let url: URL
+    try {
+      url = new URL(String(pasted ?? '').trim())
+    } catch {
+      return Promise.reject(new ConnectorError('invalid', '这不是一个完整的网址。把浏览器地址栏里的整个地址复制过来。'))
+    }
+    if (!url.searchParams.has('state')) {
+      return Promise.reject(new ConnectorError('invalid', '这个地址里没有授权结果。要复制的是在 Google 页面点了「继续」之后，浏览器跳转到的那个地址（以 http://127.0.0.1 开头）。'))
+    }
+    return this.finish(url.searchParams)
   }
 
   /** Starts authorization: returns the provider URL to open in the user's browser. */
@@ -318,12 +511,12 @@ export class Connectors {
   }
 
   /** Connectors the agent may use now, with the user's policy for each of their tools. */
-  connected(): Array<{ id: string; account?: string; scopes: string[]; tools: Record<string, ToolPolicy> }> {
+  connected(): Array<{ id: string; account?: string; scopes: string[]; tools: Record<string, ToolPolicy>; watch?: MailWatch }> {
     return CATALOG.flatMap(entry => {
       const row = this.store.getConnector(entry.id)
       if (row?.status !== 'connected') return []
       const tools = Object.fromEntries(this.tools(entry).map(t => [t.name, t.policy]))
-      return [{ id: entry.id, ...(row.account ? { account: row.account } : {}), scopes: row.scopes, tools }]
+      return [{ id: entry.id, ...(row.account ? { account: row.account } : {}), scopes: row.scopes, tools, ...(entry.watch ? { watch: this.watchOf(entry.id) } : {}) }]
     })
   }
 
@@ -397,9 +590,28 @@ export class Connectors {
   }
 
   private client(): OAuthClient {
-    if (!this.google) throw new ConnectorError('unavailable', 'this server has no Google OAuth client configured')
-    return this.google
+    const client = this.google
+    if (!client) throw new ConnectorError('unavailable', '还没有导入 Google OAuth 客户端。')
+    return client
   }
+}
+
+const clip = (value: unknown, max: number): string | undefined => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined)
+
+/** One alert from the agent, or undefined when it lacks what a row needs. */
+function parseMailAlert(raw: unknown): MailAlert | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const a = raw as Record<string, unknown>
+  const messageId = clip(a.messageId, 100)
+  const subject = clip(a.subject, 300) ?? '(无主题)'
+  const from = clip(a.from, 300)
+  const summary = clip(a.summary, 600)
+  if (!messageId || !from || !summary) return undefined
+  const threadId = clip(a.threadId, 100)
+  const why = clip(a.why, 200)
+  const deadline = clip(a.deadline, 60)
+  const receivedAt = typeof a.receivedAt === 'number' && Number.isFinite(a.receivedAt) ? a.receivedAt : undefined
+  return { messageId, from, subject, summary, ...(threadId ? { threadId } : {}), ...(receivedAt ? { receivedAt } : {}), ...(why ? { why } : {}), ...(deadline ? { deadline } : {}) }
 }
 
 interface TokenResponse {

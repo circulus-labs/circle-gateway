@@ -9,7 +9,7 @@ Circle 的网关。设备和 agent 之间端到端加密：网关只做**中继*
                                                   └─ agent-host + dsh：模型和工具
 ```
 
-设计见 [circle-docs/e2e-relay.md](../circle-docs/e2e-relay.md)。没有端到端加密的旧方案（v1）在 [docs/v1.md](docs/v1.md)，现在只在需要 Gmail 时用。
+设计见 [circle-docs/e2e-relay.md](../circle-docs/e2e-relay.md)。没有端到端加密的旧方案（v1）在 [docs/v1.md](docs/v1.md)。
 
 ## 部署和运行
 
@@ -167,7 +167,7 @@ home（agent 容器里的对话服务器），和 v1 的网关是同一份代码
 - abort：让 agent-host 重启 dsh（dsh 没有取消方法），会话随后恢复
 - 提醒事项（日程）：列表存在网关，设备和 agent（经 agent 入口）读写同一份；带时间的提醒到点时记一条 `reminder_due` 事件，再像用户消息一样经发件箱交给 agent（`<circle-reminder>`），由 agent 提醒用户
 - 文献库：agent 的 `@circle/dsh-papers` 把工作区里的文献库（论文信息、PDF、笔记、译文）镜像过来，设备只读，有变化时推 `papers_changed`
-- connectors（现在只有 Gmail，**只在 v1 可用**）：替用户走 OAuth 授权，保管 refresh token（加密存储）和 OAuth 应用的 client secret，给容器里的插件发短期 access token。多租户模式下这部分应该归 circle-server
+- connectors（现在只有 Gmail）：Circle 没有统一的 Google 应用，每个用户在 Google Cloud 建一个自己的「桌面应用」OAuth 客户端，在客户端「设置 → 连接器」里按引导导入（存在数据目录的 `google-oauth-client.json`）；运营方也可以用 `GATEWAY_GOOGLE_OAUTH_CLIENT_FILE` 给所有人配一个。替用户走 OAuth 授权，保管 refresh token（加密存储）和 OAuth 应用的 client secret，给容器里的插件发短期 access token。多租户模式下这部分应该归 circle-server
 
 不负责：账号体系、计费、容器编排（circle-server）；agent 能力本身（dsh 和 circle-plugins）。
 
@@ -210,7 +210,7 @@ pnpm test
 
 测试用一个假的 agent（按 dsh 的线上格式应答）连进网关，覆盖：配对和鉴权、离线排队后送达、卡片多端显示且先答者生效、断线答卡后重新送达、按游标补发、abort、凭证吊销、网关重启后数据还在。
 附件的测试：上传鉴权、按文件头判断图片（扩展名是 .png 但内容不是图片的算普通文件）、文件名去掉目录、超过 20 MB 返回 413、图片内联和文件先存进容器、只有附件的消息、未知附件 id 被拒、旧 agent 镜像收不了文件时的送达失败提示、排队中的附件在网关重启后照样送达、旧数据库自动加列。
-connector 的测试用一个假的 Google：授权链接的参数、伪造或重放的 `state` 被拒、PKCE 校验、refresh token 在数据库文件里是密文、只有 agent 凭证能取 token、并发刷新只刷一次、授权被撤销后变成 `expired`、断开时吊销、日志里没有 token、用户拒绝授权、授权后查不到账号时吊销刚拿到的授权；工具权限的默认值、修改、非法值、旧授权标成 `outdated`、断开后设置还在。
+connector 的测试用一个假的 Google：授权链接的参数、伪造或重放的 `state` 被拒、PKCE 校验、refresh token 在数据库文件里是密文、只有 agent 凭证能取 token、并发刷新只刷一次、授权被撤销后变成 `expired`、断开时吊销、日志里没有 token、用户拒绝授权、授权后查不到账号时吊销刚拿到的授权；工具权限的默认值、修改、非法值、旧授权标成 `outdated`、断开后设置还在；导入自己的 OAuth 客户端（只收桌面应用类型、文件 mode 600、重启后还在、换客户端时吊销旧授权、移除）和粘贴跳转地址完成授权。
 模型设置的测试：`config.json` 导入（key 交给 agent 后从文件删掉，交接只发生一次；文件没变时设备的修改保留；改了文件再导入；坏文件不影响现有设置），按 agent 的模型目录校验模型和推理强度，`revision` 冲突返回 409，换模型时重启运行时并带上新的推理强度，回复中途的修改等空闲后生效，自定义端点下发给 agent，key 只转发不落盘、不进日志，agent 拒绝的模型自动回滚，运行时用的模型不对时自动重启，旧 agent 镜像照常工作。
 全部显示 `✔` 即通过。
 端到端的测试：中间人、篡改、重放、乱序、官方测试向量，中继和日志里没有明文；网站密钥和凭据卡片（值不进事件和日志）。
@@ -232,6 +232,9 @@ connector 的测试用一个假的 Google：授权链接的参数、伪造或重
 | `POST /v1/attachments?name=`、`GET /v1/attachments/:id` | 上传附件（请求体是文件，最大 20 MB）、下载附件 |
 | `GET /v1/connectors`、`POST /v1/connectors/:id/connect`、`DELETE /v1/connectors/:id` | connector 状态（含每个工具的权限）、开始授权、断开 |
 | `PUT /v1/connectors/:id/tools/:tool` | 改一个工具的权限：`allow` / `ask` / `deny` |
+| `PUT`、`DELETE /v1/connectors/:id/oauth-client` | 导入或移除用户自己的 OAuth 客户端（Google Cloud 下载的 JSON，只收「桌面应用」类型） |
+| `PUT /v1/connectors/:id/watch` | Gmail 的「主动查看新邮件」开关和间隔 |
+| `POST /v1/connectors/:id/finish` | 浏览器和 home 不在同一台机器时，粘贴授权后跳到的地址来完成授权 |
 | `GET /v1/plugins`、`PUT /v1/plugins/:id`、`PUT /v1/plugins/:id/tools/:tool` | agent 自带插件（文献、日程）的列表、开关、每个工具的权限；插件从 `GET /v1/agent/plugins` 读取并执行 |
 | `PUT/DELETE /v1/plugins/:id/keys/:name` | 插件的外部服务 key（比如文献的 OpenAlex），和模型的 key 一样转给 agent 的凭证库，网关不保存 |
 | `GET /v1/reminders`、`POST /v1/reminders`、`PATCH /v1/reminders/:id`、`DELETE /v1/reminders/:id` | 提醒事项（日程）；agent 入口上同样的接口在 `/v1/agent/reminders`，给 `@circle/dsh-reminders` 插件用 |
@@ -297,7 +300,7 @@ connector 的测试用一个假的 Google：授权链接的参数、伪造或重
 
 端到端：
 
-- Gmail 授权不可用（OAuth 回调到不了 home），要用 Gmail 只能跑 v1。
+- Gmail 授权的回调是 home 的本机地址（`http://127.0.0.1:端口`）：浏览器在别的机器上（手机、Docker 部署）时要把跳转后的地址粘贴回 Circle。
 - 没有推送。
 - Noise 这一层是自己实现的，有官方测试向量和互通测试，没有第三方审计；会话内不换密钥，重连才换。
 - 模型的工具读得到模型 API key（同一个系统用户）。其他隔离的边界见 [circle-docs/browser-secrets.md](../circle-docs/browser-secrets.md) 第 4、5 节。

@@ -229,6 +229,9 @@ async function chat(): Promise<void> {
       case 'reminder_due':
         console.log(dim(`  ⏰ ${event.reminder.title}`))
         break
+      case 'mail_alert':
+        console.log(dim(`  ✉ ${event.alerts.map(a => a.subject).join(' · ')}`))
+        break
       case 'notice':
         console.log(dim(`  [${event.level}] ${event.text}`))
         break

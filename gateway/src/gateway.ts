@@ -56,6 +56,9 @@ import {
   type PapersResponse,
   type HistoryResponse,
   type ConnectResponse,
+  type ConnectorFinished,
+  type ConnectorFinishRequest,
+  type MailWatchRequest,
   type ToolPolicyRequest,
   type PluginEnabledRequest,
   type PluginsResponse,
@@ -236,7 +239,27 @@ export class Gateway {
     if (route === 'GET /healthz') return json(res, 200, { ok: true, agent: this.conversation.status() })
     if (!route.includes(' /v1/agent/')) return json(res, 404, { error: 'not found' })
     if (!this.isAgent(req)) return json(res, 401, { error: 'unauthorized' })
-    if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
+    if (route === 'GET /v1/agent/connectors') {
+      // The model too: the mail watch picks what matters with the user's chosen model.
+      const settings = this.settings.get()
+      const ref = parseModelRef(settings.model)
+      const model = { provider: ref.provider, model: ref.model, ...(settings.reasoning ? { reasoning: settings.reasoning } : {}) }
+      return json(res, 200, { connectors: this.connectors.connected(), model })
+    }
+    const check = /^POST \/v1\/agent\/connectors\/([\w-]+)\/check$/.exec(route)
+    if (check) {
+      let body: unknown
+      try {
+        body = await readJson(req, 128 * 1024)
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, () => {
+        const alerts = this.connectors.reportCheck(check[1]!, body)
+        if (alerts.length) this.conversation.mailAlert(check[1]!, alerts)
+        return { ok: true, delivered: alerts.length }
+      })
+    }
     if (route === 'GET /v1/agent/plugins') return json(res, 200, { plugins: this.plugins.forAgent() })
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
@@ -563,6 +586,50 @@ export class Gateway {
         const started = this.connectors.begin(connect[1]!, `${base}/v1/oauth/callback`)
         this.log(`device ${deviceId} started connecting ${connect[1]}`)
         return started
+      })
+    }
+    const oauthClient = /^(PUT|DELETE) \/v1\/connectors\/([\w-]+)\/oauth-client$/.exec(route)
+    if (oauthClient) {
+      const id = oauthClient[2]!
+      if (oauthClient[1] === 'DELETE') {
+        return this.connectorCall(res, () => {
+          this.log(`device ${deviceId} removed the OAuth client for ${id}`)
+          return this.connectors.removeClient(id)
+        })
+      }
+      let file: unknown
+      try {
+        file = JSON.parse(await readBody(req))
+      } catch {
+        return json(res, 400, { error: 'invalid', message: '这不是 JSON 文件。要导入的是 Google Cloud 下载的 client_secret_….json。' })
+      }
+      return this.connectorCall(res, () => {
+        this.log(`device ${deviceId} imported an OAuth client for ${id}`)
+        return this.connectors.importClient(id, file)
+      })
+    }
+    const watch = /^PUT \/v1\/connectors\/([\w-]+)\/watch$/.exec(route)
+    if (watch) {
+      let body: Partial<MailWatchRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<MailWatchRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, () => this.connectors.setWatch(watch[1]!, body))
+    }
+    const finish = /^POST \/v1\/connectors\/([\w-]+)\/finish$/.exec(route)
+    if (finish) {
+      let body: Partial<ConnectorFinishRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<ConnectorFinishRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, async (): Promise<ConnectorFinished> => {
+        const done = await this.connectors.finishFromUrl(body?.url)
+        this.log(`device ${deviceId} finished connecting ${finish[1]} by pasting the redirect`)
+        return done
       })
     }
     const policy = /^PUT \/v1\/connectors\/([\w-]+)\/tools\/([\w-]+)$/.exec(route)
