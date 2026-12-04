@@ -17,18 +17,40 @@ async function fakeBrowserd() {
   const viewers = new Set()
   const created = []
   const inputs = []
+  const links = new Set()
+  const hellos = []
+  const linkFrames = []
+  const provider = { value: 'own' }
   const server = createServer(socket => {
     socket.setEncoding('utf8')
     let buffer = ''
-    socket.on('close', () => viewers.delete(socket))
+    socket.on('close', () => {
+      viewers.delete(socket)
+      links.delete(socket)
+    })
     socket.on('data', chunk => {
       buffer += chunk
       let i
       while ((i = buffer.indexOf('\n')) >= 0) {
-        const { id, method, params } = JSON.parse(buffer.slice(0, i))
+        const line = buffer.slice(0, i)
         buffer = buffer.slice(i + 1)
+        const { id, method, params } = JSON.parse(line)
         const reply = body => socket.write(`${JSON.stringify({ id, ...body })}\n`)
-        if (method === 'view.subscribe') {
+        if (links.has(socket)) {
+          // A link frame: echo CDP back as if Chrome answered.
+          const frame = JSON.parse(line)
+          linkFrames.push(frame)
+          socket.write(`${JSON.stringify({ type: 'cdp', message: { id: frame.message?.id, result: { echoed: true } } })}\n`)
+          continue
+        }
+        if (method === 'link.attach') {
+          links.add(socket)
+          hellos.push(params.hello)
+          reply({ result: { attached: true } })
+        } else if (method === 'provider.get' || method === 'provider.set') {
+          if (method === 'provider.set') provider.value = params.provider
+          reply({ result: { provider: provider.value, chrome: { connected: links.size > 0 } } })
+        } else if (method === 'view.subscribe') {
           viewers.add(socket)
           reply({ result: { subscribed: true } })
           socket.write(`${JSON.stringify({ event: 'frame', mime: 'image/jpeg', data: 'AAAA', url: 'https://example.com/' })}\n`)
@@ -53,7 +75,7 @@ async function fakeBrowserd() {
     })
   })
   await new Promise(r => server.listen(path, r))
-  return { path, created, inputs, close: () => { server.close(); rmSync(dir, { recursive: true, force: true }) } }
+  return { path, created, inputs, links, hellos, linkFrames, close: () => { server.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 
 test('without browserd there are no credential or browser features', async () => {
@@ -249,3 +271,51 @@ test('the device drives the browser: input goes to browserd on the view connecti
     bd.close()
   }
 })
+
+test("the user's Chrome: the app's link reaches browserd after hello, frames pass both ways; the provider is browserd's", async () => {
+  const bd = await fakeBrowserd()
+  const gw = await startGateway({ browserAdminSocket: bd.path })
+  try {
+    assert.ok((await (await fetch(`${gw.http}/v1/info`)).json()).features.includes('browser-link'))
+    const { token } = await pair(gw)
+    const auth = { authorization: `Bearer ${token}` }
+    const url = `${gw.http.replace('http', 'ws')}/v1/browser/link`
+    // No device credential, no link.
+    const refused = new WebSocket(url)
+    assert.equal(await new Promise(r => refused.on('unexpected-response', (_req, res) => r(res.statusCode))), 401)
+
+    const ws = new WebSocket(url, { headers: auth })
+    const frames = []
+    ws.on('message', data => frames.push(JSON.parse(String(data))))
+    await new Promise(r => ws.on('open', r))
+    ws.send(JSON.stringify({ type: 'hello', version: '0.1.0', product: 'Chrome/158', extra: { not: 'kept' } }))
+    await until(() => frames.some(f => f.type === 'ready'))
+    assert.deepEqual(bd.hellos, [{ version: '0.1.0', product: 'Chrome/158' }])
+    ws.send(JSON.stringify({ type: 'cdp', message: { id: 7, result: {} } }))
+    await until(() => frames.some(f => f.type === 'cdp'))
+    assert.deepEqual(bd.linkFrames, [{ type: 'cdp', message: { id: 7, result: {} } }])
+    assert.deepEqual(frames.find(f => f.type === 'cdp'), { type: 'cdp', message: { id: 7, result: { echoed: true } } })
+
+    const get = await (await fetch(`${gw.http}/v1/browser/provider`, { headers: auth })).json()
+    assert.deepEqual(get, { provider: 'own', chrome: { connected: true } })
+    const put = await fetch(`${gw.http}/v1/browser/provider`, { method: 'PUT', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ provider: 'chrome' }) })
+    assert.equal((await put.json()).provider, 'chrome')
+    const bad = await fetch(`${gw.http}/v1/browser/provider`, { method: 'PUT', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ provider: 'safari' }) })
+    assert.equal(bad.status, 400)
+
+    // Closing the app's socket unlinks the Chrome in browserd.
+    ws.close()
+    await until(() => bd.links.size === 0)
+  } finally {
+    await gw.stop()
+    bd.close()
+  }
+})
+
+async function until(check, ms = 5000) {
+  const end = Date.now() + ms
+  while (!check()) {
+    if (Date.now() > end) throw new Error('timed out')
+    await new Promise(r => setTimeout(r, 20))
+  }
+}

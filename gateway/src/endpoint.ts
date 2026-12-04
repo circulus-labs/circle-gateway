@@ -433,7 +433,7 @@ export class Endpoint {
 
   private openSocket(session: Session, id: string, path: string): void {
     const closed = (code: number, reason: string) => this.reply(session, { t: 'ws_closed', id, code, reason })
-    if (!['/v1/client', '/v1/browser'].includes(path.split('?')[0]!) || session.sockets.has(id)) return closed(4404, 'not found')
+    if (!['/v1/client', '/v1/browser', '/v1/browser/link'].includes(path.split('?')[0]!) || session.sockets.has(id)) return closed(4404, 'not found')
     const url = `${this.options.home.url.replace(/^http/, 'ws')}${path}`
     const socket = new WebSocket(url, { headers: { authorization: `Bearer ${session.record!.homeToken}` } })
     session.sockets.set(id, socket)

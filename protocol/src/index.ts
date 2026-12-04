@@ -386,7 +386,7 @@ export interface InfoResponse {
  *   repeat (`repeat`); POST /v1/reminders/:id/run runs one now
  * - feeds: the 动态 feed the agent curates for the user (GET /v1/feeds …), the 动态 panel
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'e2e-pairing' | 'tasks' | 'feeds'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -1360,6 +1360,29 @@ export type BrowserInput =
  * also answers an open browser card), stops touching it for 3 minutes, or closes the view.
  */
 export type BrowserClientMessage = { type: 'input'; input: BrowserInput } | { type: 'control'; take: boolean }
+
+/** Which browser the agent uses (feature "browser-link"): its own, or the user's Chrome through Circle's extension. */
+export type BrowserProvider = 'own' | 'chrome'
+
+/** GET / PUT /v1/browser/provider. `chrome.connected`: the extension is linked right now. */
+export interface BrowserProviderInfo {
+  provider: BrowserProvider
+  chrome: { connected: boolean; product?: string; extension?: string }
+}
+
+/**
+ * WS /v1/browser/link (feature "browser-link"): the user's Chrome, from the Circle app that its
+ * extension's native host reached. Text frames, one JSON object each. The device sends
+ * `hello` first (what the extension said); the server answers `ready`, then both sides carry
+ * `cdp` frames (Chrome DevTools Protocol messages between browserd and the extension). The server
+ * sends `release` when the agent lets go of the tabs. Closing the socket unlinks the Chrome.
+ */
+export type BrowserLinkFrame =
+  | { type: 'hello'; version?: string; product?: string; userAgent?: string }
+  | { type: 'ready' }
+  | { type: 'cdp'; message: Record<string, unknown> }
+  | { type: 'release' }
+  | { type: 'error'; code: string; message: string }
 
 /** POST /v1/agent/browser-handoffs (agent credential): asks the user to do something in the browser; answers when they are done. */
 export interface BrowserHandoffRequest {
