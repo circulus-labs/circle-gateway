@@ -255,3 +255,49 @@ test('tool policies: defaults, changes, validation, and they survive a reconnect
     await gw.stop()
   }
 })
+
+test('the agent asks which connector covers a site before signing in there', async () => {
+  const google = fakeGoogle()
+  const gw = await startGateway({ connectors: store => new Connectors({ store, key: KEY, google: CLIENT, fetch: google.http }) })
+  try {
+    const { token } = await pair(gw)
+    const headers = auth(token)
+    const forSite = async site => {
+      const res = await fetch(`${gw.agentHttp}/v1/agent/connectors/for-site?site=${encodeURIComponent(site)}`, { headers: auth(AGENT_TOKEN) })
+      assert.equal(res.status, 200)
+      return (await res.json()).connectors
+    }
+    assert.equal((await fetch(`${gw.agentHttp}/v1/agent/connectors/for-site?site=https://mail.google.com`)).status, 401)
+
+    // Not connected yet: the agent learns the user could connect it.
+    assert.deepEqual(await forSite('https://mail.google.com/mail/u/0/#inbox'), [
+      { id: 'gmail', name: 'Gmail', match: 'service', available: true, status: 'disconnected', tools: ['gmail_search', 'gmail_read', 'gmail_draft', 'gmail_send', 'gmail_label', 'gmail_trash'] },
+    ])
+    // The shared Google sign-in page is only a "login" match; other sites match nothing.
+    assert.equal((await forSite('https://accounts.google.com/v3/signin/identifier?continue=x'))[0].match, 'login')
+    assert.deepEqual(await forSite('https://login.microsoftonline.com/'), [])
+    assert.deepEqual(await forSite('https://mail.google.com.evil.example/'), [])
+    assert.deepEqual(await forSite('not a url'), [])
+    assert.deepEqual(await forSite(''), [])
+
+    // Connected, with a tool turned off: that tool is left out.
+    await fetch(`${gw.http}/v1/connectors/gmail/tools/gmail_trash`, { ...json({ policy: 'deny' }), headers: { ...headers, 'content-type': 'application/json' } })
+    const started = await (await fetch(`${gw.http}/v1/connectors/gmail/connect`, { method: 'POST', headers })).json()
+    await fetch(`${gw.http}/v1/oauth/callback?state=${new URL(started.url).searchParams.get('state')}&code=good-code`)
+    const [gmail] = await forSite('https://gmail.com')
+    assert.equal(gmail.status, 'connected')
+    assert.ok(!gmail.tools.includes('gmail_trash'))
+  } finally {
+    await gw.stop()
+  }
+})
+
+test('without an OAuth client a covered site reports the connector as unavailable', async () => {
+  const gw = await startGateway()
+  try {
+    const res = await fetch(`${gw.agentHttp}/v1/agent/connectors/for-site?site=https://mail.google.com`, { headers: auth(AGENT_TOKEN) })
+    assert.deepEqual((await res.json()).connectors.map(c => [c.id, c.available, c.status]), [['gmail', false, 'disconnected']])
+  } finally {
+    await gw.stop()
+  }
+})

@@ -46,6 +46,14 @@ interface CatalogEntry {
   /** Scopes a new grant asks for; a stored grant missing any of them is `outdated`. */
   scopes: string[]
   tools: CatalogTool[]
+  /**
+   * Where the agent's browser would otherwise sign in for what this connector does. `service`:
+   * the service's own pages (the connector's tools replace them). `login`: a sign-in page shared
+   * with other services, so the connector may or may not cover what the agent is after.
+   * Sites behind a login almost always run bot checks, so the browser plugin offers the connector
+   * before it types a password (GET /v1/agent/connectors/for-site).
+   */
+  sites: { service: string[]; login: string[] }
   /** Finds the account a fresh grant acts as (shown to the user, given to the agent). */
   account(accessToken: string, http: Http): Promise<string>
 }
@@ -68,6 +76,10 @@ export const CATALOG: readonly CatalogEntry[] = [
       { name: 'gmail_label', title: '整理邮件', description: '归档、标为已读或未读、加星标、加减标签', access: 'write', defaultPolicy: 'ask' },
       { name: 'gmail_trash', title: '删除邮件', description: '移到垃圾箱，30 天内可以在 Gmail 里恢复', access: 'delete', defaultPolicy: 'ask' },
     ],
+    sites: {
+      service: ['https://mail.google.com', 'https://gmail.com', 'https://www.gmail.com'],
+      login: ['https://accounts.google.com'],
+    },
     async account(accessToken, http) {
       const res = await http(GOOGLE.gmailProfile, { headers: { authorization: `Bearer ${accessToken}` } })
       const body = (await res.json().catch(() => ({}))) as { emailAddress?: string; error?: { message?: string } }
@@ -159,6 +171,19 @@ export interface AgentToken {
   expiresAt: number
   account: string
   scopes: string[]
+}
+
+/** A connector that covers a site, for the agent (GET /v1/agent/connectors/for-site). */
+export interface SiteConnector {
+  id: string
+  name: string
+  /** `service`: the connector replaces this site. `login`: a shared sign-in page it may cover. */
+  match: 'service' | 'login'
+  /** False when this server cannot connect it (no OAuth app for the provider). */
+  available: boolean
+  status: ConnectorInfo['status']
+  /** Its tools the user has not turned off. */
+  tools: string[]
 }
 
 const GRANT_TTL_MS = 10 * 60_000
@@ -324,6 +349,27 @@ export class Connectors {
       if (row?.status !== 'connected') return []
       const tools = Object.fromEntries(this.tools(entry).map(t => [t.name, t.policy]))
       return [{ id: entry.id, ...(row.account ? { account: row.account } : {}), scopes: row.scopes, tools }]
+    })
+  }
+
+  /**
+   * Connectors that cover a site the agent's browser is about to sign in to, so it can use them
+   * instead of a password. `site` is any URL; it matches on origin. `tools` lists the tools the
+   * user has not turned off. Unknown or malformed sites match nothing.
+   */
+  forSite(site: string): SiteConnector[] {
+    let origin: string
+    try {
+      origin = new URL(site).origin
+    } catch {
+      return []
+    }
+    return CATALOG.flatMap(entry => {
+      const match = entry.sites.service.includes(origin) ? 'service' : entry.sites.login.includes(origin) ? 'login' : undefined
+      if (!match) return []
+      const row = this.store.getConnector(entry.id)
+      const tools = this.tools(entry).filter(t => t.policy !== 'deny').map(t => t.name)
+      return [{ id: entry.id, name: entry.name, match, available: this.google !== undefined, status: row ? row.status : 'disconnected', tools }]
     })
   }
 
