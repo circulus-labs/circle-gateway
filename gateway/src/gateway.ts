@@ -58,6 +58,7 @@ import {
   type ConnectResponse,
   type ConnectorFinished,
   type ConnectorFinishRequest,
+  type MailWatchRequest,
   type ToolPolicyRequest,
   type PluginEnabledRequest,
   type PluginsResponse,
@@ -238,7 +239,27 @@ export class Gateway {
     if (route === 'GET /healthz') return json(res, 200, { ok: true, agent: this.conversation.status() })
     if (!route.includes(' /v1/agent/')) return json(res, 404, { error: 'not found' })
     if (!this.isAgent(req)) return json(res, 401, { error: 'unauthorized' })
-    if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
+    if (route === 'GET /v1/agent/connectors') {
+      // The model too: the mail watch picks what matters with the user's chosen model.
+      const settings = this.settings.get()
+      const ref = parseModelRef(settings.model)
+      const model = { provider: ref.provider, model: ref.model, ...(settings.reasoning ? { reasoning: settings.reasoning } : {}) }
+      return json(res, 200, { connectors: this.connectors.connected(), model })
+    }
+    const check = /^POST \/v1\/agent\/connectors\/([\w-]+)\/check$/.exec(route)
+    if (check) {
+      let body: unknown
+      try {
+        body = await readJson(req, 128 * 1024)
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, () => {
+        const alerts = this.connectors.reportCheck(check[1]!, body)
+        if (alerts.length) this.conversation.mailAlert(check[1]!, alerts)
+        return { ok: true, delivered: alerts.length }
+      })
+    }
     if (route === 'GET /v1/agent/plugins') return json(res, 200, { plugins: this.plugins.forAgent() })
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
@@ -586,6 +607,16 @@ export class Gateway {
         this.log(`device ${deviceId} imported an OAuth client for ${id}`)
         return this.connectors.importClient(id, file)
       })
+    }
+    const watch = /^PUT \/v1\/connectors\/([\w-]+)\/watch$/.exec(route)
+    if (watch) {
+      let body: Partial<MailWatchRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<MailWatchRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, () => this.connectors.setWatch(watch[1]!, body))
     }
     const finish = /^POST \/v1\/connectors\/([\w-]+)\/finish$/.exec(route)
     if (finish) {

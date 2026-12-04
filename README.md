@@ -233,6 +233,7 @@ connector 的测试用一个假的 Google：授权链接的参数、伪造或重
 | `GET /v1/connectors`、`POST /v1/connectors/:id/connect`、`DELETE /v1/connectors/:id` | connector 状态（含每个工具的权限）、开始授权、断开 |
 | `PUT /v1/connectors/:id/tools/:tool` | 改一个工具的权限：`allow` / `ask` / `deny` |
 | `PUT`、`DELETE /v1/connectors/:id/oauth-client` | 导入或移除用户自己的 OAuth 客户端（Google Cloud 下载的 JSON，只收「桌面应用」类型） |
+| `PUT /v1/connectors/:id/watch` | Gmail 的「主动查看新邮件」开关和间隔 |
 | `POST /v1/connectors/:id/finish` | 浏览器和 home 不在同一台机器时，粘贴授权后跳到的地址来完成授权 |
 | `GET /v1/plugins`、`PUT /v1/plugins/:id`、`PUT /v1/plugins/:id/tools/:tool` | agent 自带插件（文献、日程）的列表、开关、每个工具的权限；插件从 `GET /v1/agent/plugins` 读取并执行 |
 | `PUT/DELETE /v1/plugins/:id/keys/:name` | 插件的外部服务 key（比如文献的 OpenAlex），和模型的 key 一样转给 agent 的凭证库，网关不保存 |

@@ -5,7 +5,18 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import type { ConnectorInfo, ConnectorTool, OAuthClientInfo, ToolPolicy } from '@circle/protocol'
+import {
+  MAIL_ALERT_LIMIT,
+  MAIL_WATCH_DEFAULT_MINUTES,
+  MAIL_WATCH_MAX_MINUTES,
+  MAIL_WATCH_MIN_MINUTES,
+  type ConnectorInfo,
+  type ConnectorTool,
+  type MailAlert,
+  type MailWatch,
+  type OAuthClientInfo,
+  type ToolPolicy,
+} from '@circle/protocol'
 import type { Store } from './store.js'
 
 /** An OAuth client as downloaded from Google Cloud Console ("installed" = Desktop app). */
@@ -47,6 +58,8 @@ interface CatalogEntry {
   /** Scopes a new grant asks for; a stored grant missing any of them is `outdated`. */
   scopes: string[]
   tools: CatalogTool[]
+  /** The agent can watch it for new mail on its own (MailWatch). */
+  watch?: boolean
   /** Finds the account a fresh grant acts as (shown to the user, given to the agent). */
   account(accessToken: string, http: Http): Promise<string>
 }
@@ -61,6 +74,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     provider: 'google',
     // gmail.modify covers reading, drafts, sending, labels and trash (not permanent deletion).
     scopes: ['https://www.googleapis.com/auth/gmail.modify'],
+    watch: true,
     tools: [
       { name: 'gmail_search', title: '搜索邮件', description: '按发件人、主题、日期等条件找邮件', access: 'read', defaultPolicy: 'allow' },
       { name: 'gmail_read', title: '读取邮件', description: '打开一封邮件或整个会话，看正文和附件名', access: 'read', defaultPolicy: 'allow' },
@@ -248,8 +262,80 @@ export class Connectors {
       ...(row?.account ? { account: row.account } : {}),
       ...(row ? { connectedAt: row.connectedAt } : {}),
       ...(outdated ? { outdated: true } : {}),
+      ...(entry.watch ? { watch: this.watchOf(entry.id) } : {}),
       tools: this.tools(entry),
     }
+  }
+
+  // ---------------------------------------------------------------- mail watch
+
+  private watchOf(id: string): MailWatch {
+    let stored: Partial<MailWatch> = {}
+    try {
+      stored = JSON.parse(this.store.getMeta(`connector.watch.${id}`) ?? '{}') as Partial<MailWatch>
+    } catch {
+      // a broken row means the defaults
+    }
+    return {
+      enabled: stored.enabled ?? true,
+      everyMinutes: stored.everyMinutes ?? MAIL_WATCH_DEFAULT_MINUTES,
+      ...(stored.lastCheckAt ? { lastCheckAt: stored.lastCheckAt } : {}),
+      ...(stored.lastAlertAt ? { lastAlertAt: stored.lastAlertAt } : {}),
+      ...(stored.lastError ? { lastError: stored.lastError } : {}),
+    }
+  }
+
+  private saveWatch(id: string, watch: MailWatch): void {
+    this.store.setMeta(`connector.watch.${id}`, JSON.stringify(watch))
+  }
+
+  private watchable(id: string): CatalogEntry {
+    const entry = this.entry(id)
+    if (!entry.watch) throw new ConnectorError('invalid', `${entry.name} 不能主动查看新邮件。`)
+    return entry
+  }
+
+  /** Turns the watch on or off, or changes how often it checks; answers the connector's info. */
+  setWatch(id: string, body: unknown): ConnectorInfo {
+    const entry = this.watchable(id)
+    const input = (body && typeof body === 'object' ? body : {}) as { enabled?: unknown; everyMinutes?: unknown }
+    const watch = this.watchOf(id)
+    if (input.enabled !== undefined) {
+      if (typeof input.enabled !== 'boolean') throw new ConnectorError('invalid', 'enabled 要是 true 或 false。')
+      watch.enabled = input.enabled
+    }
+    if (input.everyMinutes !== undefined) {
+      const minutes = input.everyMinutes
+      if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < MAIL_WATCH_MIN_MINUTES || minutes > MAIL_WATCH_MAX_MINUTES) {
+        throw new ConnectorError('invalid', `间隔要在 ${MAIL_WATCH_MIN_MINUTES} 到 ${MAIL_WATCH_MAX_MINUTES} 分钟之间。`)
+      }
+      watch.everyMinutes = minutes
+    }
+    this.saveWatch(id, watch)
+    this.log(`connector ${id}: watch ${watch.enabled ? `every ${watch.everyMinutes} min` : 'off'}`)
+    return this.info(entry)
+  }
+
+  /**
+   * The agent's report of one watch check. Answers the alerts worth handing on (checked and cut
+   * to size); none when the check failed, found nothing, or the watch was turned off meanwhile.
+   */
+  reportCheck(id: string, body: unknown): MailAlert[] {
+    this.watchable(id)
+    const input = (body && typeof body === 'object' ? body : {}) as { error?: unknown; alerts?: unknown }
+    const now = this.now()
+    const watch = this.watchOf(id)
+    watch.lastCheckAt = now
+    if (typeof input.error === 'string' && input.error) {
+      watch.lastError = { message: input.error.slice(0, 300), at: now }
+      this.saveWatch(id, watch)
+      return []
+    }
+    delete watch.lastError
+    const alerts = (Array.isArray(input.alerts) ? input.alerts : []).map(parseMailAlert).filter((a): a is MailAlert => a !== undefined).slice(0, MAIL_ALERT_LIMIT)
+    if (alerts.length && watch.enabled) watch.lastAlertAt = now
+    this.saveWatch(id, watch)
+    return watch.enabled ? alerts : []
   }
 
   private tools(entry: CatalogEntry): ConnectorTool[] {
@@ -425,12 +511,12 @@ export class Connectors {
   }
 
   /** Connectors the agent may use now, with the user's policy for each of their tools. */
-  connected(): Array<{ id: string; account?: string; scopes: string[]; tools: Record<string, ToolPolicy> }> {
+  connected(): Array<{ id: string; account?: string; scopes: string[]; tools: Record<string, ToolPolicy>; watch?: MailWatch }> {
     return CATALOG.flatMap(entry => {
       const row = this.store.getConnector(entry.id)
       if (row?.status !== 'connected') return []
       const tools = Object.fromEntries(this.tools(entry).map(t => [t.name, t.policy]))
-      return [{ id: entry.id, ...(row.account ? { account: row.account } : {}), scopes: row.scopes, tools }]
+      return [{ id: entry.id, ...(row.account ? { account: row.account } : {}), scopes: row.scopes, tools, ...(entry.watch ? { watch: this.watchOf(entry.id) } : {}) }]
     })
   }
 
@@ -508,6 +594,24 @@ export class Connectors {
     if (!client) throw new ConnectorError('unavailable', '还没有导入 Google OAuth 客户端。')
     return client
   }
+}
+
+const clip = (value: unknown, max: number): string | undefined => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined)
+
+/** One alert from the agent, or undefined when it lacks what a row needs. */
+function parseMailAlert(raw: unknown): MailAlert | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const a = raw as Record<string, unknown>
+  const messageId = clip(a.messageId, 100)
+  const subject = clip(a.subject, 300) ?? '(无主题)'
+  const from = clip(a.from, 300)
+  const summary = clip(a.summary, 600)
+  if (!messageId || !from || !summary) return undefined
+  const threadId = clip(a.threadId, 100)
+  const why = clip(a.why, 200)
+  const deadline = clip(a.deadline, 60)
+  const receivedAt = typeof a.receivedAt === 'number' && Number.isFinite(a.receivedAt) ? a.receivedAt : undefined
+  return { messageId, from, subject, summary, ...(threadId ? { threadId } : {}), ...(receivedAt ? { receivedAt } : {}), ...(why ? { why } : {}), ...(deadline ? { deadline } : {}) }
 }
 
 interface TokenResponse {
