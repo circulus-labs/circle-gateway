@@ -116,6 +116,8 @@ export class ModelSettingsStore {
     if (patch.model !== undefined) next.model = patch.model
     if (patch.reasoning === null) delete next.reasoning
     else if (patch.reasoning !== undefined) next.reasoning = patch.reasoning
+    if (patch.compactAt === null) delete next.compactAt
+    else if (patch.compactAt !== undefined) next.compactAt = patch.compactAt
     this.check(next, catalog)
     const modelChanged = next.model !== current.model || next.reasoning !== current.reasoning
     const providersChanged = this.agentHash(next) !== this.agentHash(current)
@@ -151,8 +153,17 @@ export class ModelSettingsStore {
     return routes
   }
 
+  /** When to compact the conversation, for the settings file; undefined: the agent's default. */
+  agentCompaction(settings = this.get()): { thresholdTokens: number } | undefined {
+    return settings.compactAt ? { thresholdTokens: settings.compactAt } : undefined
+  }
+
   agentHash(settings = this.get()): string {
-    return createHash('sha256').update(JSON.stringify(this.agentRoutes(settings))).digest('hex').slice(0, 32)
+    const routes = this.agentRoutes(settings)
+    const compaction = this.agentCompaction(settings)
+    // Without a compaction point the hash is the routes' alone, as before it existed.
+    const hashed = compaction ? { providers: routes, compaction } : routes
+    return createHash('sha256').update(JSON.stringify(hashed)).digest('hex').slice(0, 32)
   }
 
   /** Credential names the settings pane shows: every catalog provider's and each custom endpoint's. */
@@ -214,7 +225,13 @@ export class ModelSettingsStore {
     if (this.store.getMeta(IMPORT_HASH_KEY) === hash) return result
     try {
       const current = this.get()
-      const next: ModelSettings = { revision: current.revision, model: current.model, providers: current.providers, ...(current.reasoning ? { reasoning: current.reasoning } : {}) }
+      const next: ModelSettings = {
+        revision: current.revision,
+        model: current.model,
+        providers: current.providers,
+        ...(current.reasoning ? { reasoning: current.reasoning } : {}),
+        ...(current.compactAt ? { compactAt: current.compactAt } : {}),
+      }
       if (part.model !== undefined) {
         if (typeof part.model !== 'string') throw new Error('model must be "provider/model"')
         next.model = part.model.trim()

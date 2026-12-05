@@ -123,7 +123,23 @@ export interface CredentialCard extends CardBase {
   toolCallId?: string
 }
 
-export type Card = QuestionCard | ApprovalCard | CredentialCard
+/**
+ * The agent asks the user to do something in its browser themselves (feature "browser-input"):
+ * log in past a captcha or a phone check, pick something only they can. The user opens the
+ * 浏览器 panel, takes the browser over, and answers `done` (or hands the browser back there,
+ * which answers it too); `cancel` skips it. The tool waits until then.
+ */
+export interface BrowserCard extends CardBase {
+  kind: 'browser'
+  /** What the agent needs done, in its words. */
+  reason: string
+  /** The page the browser is on, when the agent knows. */
+  url?: string
+  /** The tool call waiting for it. */
+  toolCallId?: string
+}
+
+export type Card = QuestionCard | ApprovalCard | CredentialCard | BrowserCard
 export type CardKind = Card['kind']
 
 export interface QuestionAnswer {
@@ -141,6 +157,8 @@ export type CardResponse =
   | { action: 'cancel' } // any card: dismiss without answering
   /** Credential cards, set by the server once the login reached browserd: the handle the agent got, never the values. */
   | { action: 'provided'; secretId: string; saved: boolean }
+  /** Browser cards: the user did it. `note`: anything they want to tell the agent. */
+  | { action: 'done'; note?: string }
 
 /**
  * - answered: someone answered it (on any device)
@@ -368,7 +386,7 @@ export interface InfoResponse {
  *   repeat (`repeat`); POST /v1/reminders/:id/run runs one now
  * - feeds: the 动态 feed the agent curates for the user (GET /v1/feeds …), the 动态 panel
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'e2e-pairing' | 'tasks' | 'feeds'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -644,7 +662,17 @@ export interface ModelSettings {
   reasoning?: ReasoningEffort
   /** Keyed by route id. */
   providers: Record<string, CustomProvider>
+  /**
+   * When a long conversation is compacted (summarised to make room), in tokens: one of
+   * COMPACT_AT_TOKENS. Absent: the agent's default (80% of the model's context window). A model
+   * with a smaller window compacts before it fills up anyway.
+   */
+  compactAt?: CompactAtTokens
 }
+
+/** The points the user can pick for compacting the conversation. */
+export const COMPACT_AT_TOKENS = [300_000, 400_000, 500_000, 1_000_000] as const
+export type CompactAtTokens = (typeof COMPACT_AT_TOKENS)[number]
 
 export interface CredentialStatus {
   configured: boolean
@@ -674,6 +702,8 @@ export interface SettingsPatch {
   /** null: back to the model's default. */
   reasoning?: ReasoningEffort | null
   providers?: Record<string, CustomProvider | null>
+  /** null: back to the agent's default. */
+  compactAt?: CompactAtTokens | null
 }
 
 /** PUT /v1/settings/credentials/:name (auth). DELETE removes it. Both answer a CredentialStatus. */
@@ -755,6 +785,10 @@ export function parseSettingsPatch(value: unknown): SettingsPatch | { error: str
   if (value.reasoning !== undefined) {
     if (value.reasoning !== null && !REASONING_EFFORTS.includes(value.reasoning as ReasoningEffort)) return { error: `reasoning must be one of ${REASONING_EFFORTS.join(', ')}, or null` }
     patch.reasoning = value.reasoning as ReasoningEffort | null
+  }
+  if (value.compactAt !== undefined) {
+    if (value.compactAt !== null && !COMPACT_AT_TOKENS.includes(value.compactAt as CompactAtTokens)) return { error: `compactAt must be one of ${COMPACT_AT_TOKENS.join(', ')}, or null` }
+    patch.compactAt = value.compactAt as CompactAtTokens | null
   }
   if (value.providers !== undefined) {
     if (!isObject(value.providers)) return { error: 'providers must be an object' }
@@ -1199,6 +1233,9 @@ export function parseCardResponse(value: unknown): CardResponse | { error: strin
     case 'reject':
     case 'cancel':
       return { action: value.action }
+    case 'done':
+      if (value.note !== undefined && (typeof value.note !== 'string' || value.note.length > 1000)) return { error: 'done.note must be text of at most 1000 characters' }
+      return value.note?.trim() ? { action: 'done', note: value.note.trim() } : { action: 'done' }
     case 'answer': {
       if (!Array.isArray(value.answers)) return { error: 'answer needs "answers"' }
       const answers: QuestionAnswer[] = []
@@ -1220,6 +1257,8 @@ export function parseCardResponse(value: unknown): CardResponse | { error: strin
 export function checkCardResponse(card: Card, response: CardResponse): string | undefined {
   if (response.action === 'cancel') return undefined
   if (card.kind === 'credential') return 'credential cards are answered with POST /v1/cards/:id/credential, or "cancel"'
+  if (card.kind === 'browser') return response.action === 'done' ? undefined : 'browser cards take "done" or "cancel"'
+  if (response.action === 'done') return '"done" answers browser cards only'
   if (response.action === 'provided') return '"provided" is set by the server'
   if (card.kind === 'approval') {
     return response.action === 'allow' || response.action === 'reject' ? undefined : 'approval cards take "allow", "reject" or "cancel"'
@@ -1317,4 +1356,59 @@ export type BrowserViewMessage =
   | { event: 'frame'; mime: string; data: string; url: string }
   /** No browser running right now. */
   | { event: 'idle' }
+  /** Who drives the browser (feature "browser-input"): sent on subscribe and whenever it changes. */
+  | { event: 'control'; by: 'user' | 'agent' }
+
+/**
+ * The user's input on the live view (feature "browser-input"). x and y are fractions (0..1) of
+ * the frame shown. Single characters are typed with `text`; `key` is for named keys and for
+ * shortcuts with ControlOrMeta (copy, select all…).
+ */
+export type BrowserInput =
+  | { type: 'mouse'; action: 'move' | 'down' | 'up' | 'wheel'; x: number; y: number; button?: 'left' | 'right' | 'middle'; clickCount?: number; dx?: number; dy?: number }
+  | { type: 'key'; action: 'press' | 'down' | 'up'; key: string; modifiers?: Array<'Shift' | 'Alt' | 'ControlOrMeta'> }
+  | { type: 'text'; text: string }
+  | { type: 'nav'; action: 'open' | 'back' | 'forward' | 'reload'; url?: string }
+
+/**
+ * WS /v1/browser, device to server (feature "browser-input"). Any input takes the browser over:
+ * the agent's page actions wait until the user hands it back (`control` with `take: false`, which
+ * also answers an open browser card), stops touching it for 3 minutes, or closes the view.
+ */
+export type BrowserClientMessage = { type: 'input'; input: BrowserInput } | { type: 'control'; take: boolean }
+
+/** Which browser the agent uses (feature "browser-link"): its own, or the user's Chrome through Circle's extension. */
+export type BrowserProvider = 'own' | 'chrome'
+
+/** GET / PUT /v1/browser/provider. `chrome.connected`: the extension is linked right now. */
+export interface BrowserProviderInfo {
+  provider: BrowserProvider
+  chrome: { connected: boolean; product?: string; extension?: string }
+}
+
+/**
+ * WS /v1/browser/link (feature "browser-link"): the user's Chrome, from the Circle app that its
+ * extension's native host reached. Text frames, one JSON object each. The device sends
+ * `hello` first (what the extension said); the server answers `ready`, then both sides carry
+ * `cdp` frames (Chrome DevTools Protocol messages between browserd and the extension). The server
+ * sends `release` when the agent lets go of the tabs. Closing the socket unlinks the Chrome.
+ */
+export type BrowserLinkFrame =
+  | { type: 'hello'; version?: string; product?: string; userAgent?: string }
+  | { type: 'ready' }
+  | { type: 'cdp'; message: Record<string, unknown> }
+  | { type: 'release' }
+  | { type: 'error'; code: string; message: string }
+
+/** POST /v1/agent/browser-handoffs (agent credential): asks the user to do something in the browser; answers when they are done. */
+export interface BrowserHandoffRequest {
+  reason: string
+  url?: string
+  toolCallId?: string
+}
+
+export type BrowserHandoffOutcome =
+  | { status: 'done'; note?: string } // the user says they did it
+  | { status: 'cancelled' } // the user skipped it
+  | { status: 'aborted' } // the agent stopped waiting, or the runtime restarted
 

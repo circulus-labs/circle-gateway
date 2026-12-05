@@ -13,6 +13,7 @@
 //                             GET/POST /v1/secrets · PUT/DELETE /v1/secrets/:id · POST /v1/cards/:id/credential
 //                             POST /v1/e2e/pairing (home mode: a pairing code for a device that comes through the relay)
 //                             WS /v1/browser (home mode, with browserd)
+//                             GET/PUT /v1/browser/provider · WS /v1/browser/link (the user's Chrome, through Circle's extension)
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
@@ -22,6 +23,7 @@
 //                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
 //                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
 //                             POST /v1/agent/credential-requests (answers once the user has)
+//                             POST /v1/agent/browser-handoffs (answers once the user is done)
 //                             GET/POST /v1/agent/feeds · PUT /v1/agent/feeds/:id/image · GET/PUT /v1/agent/feeds/state
 //                             GET /v1/agent/history (the conversation's words, for the user profile)
 //
@@ -50,6 +52,9 @@ import {
   parseSettingsPatch,
   type CredentialRequest,
   type AgentHistoryResponse,
+  type BrowserClientMessage,
+  type BrowserLinkFrame,
+  type BrowserProviderInfo,
   type FeedsResponse,
   type SettingsResponse,
   type PaperDocumentKind,
@@ -146,6 +151,7 @@ export class Gateway {
   private agentServer: Server | undefined
   private readonly clientWss: WebSocketServer
   private readonly agentWss: WebSocketServer
+  private readonly linkWss: WebSocketServer
   private pairFailures: number[] = []
   private readonly browserd: BrowserdAdmin | undefined
 
@@ -178,6 +184,12 @@ export class Gateway {
       handleProtocols: protocols => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
     })
     this.agentWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 })
+    // The Chrome link carries CDP: a screenshot or a large page's accessibility tree in one frame.
+    this.linkWss = new WebSocketServer({
+      noServer: true,
+      maxPayload: 32 * 1024 * 1024,
+      handleProtocols: protocols => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
+    })
     this.browserd = options.browserAdminSocket ? new BrowserdAdmin(options.browserAdminSocket) : undefined
   }
 
@@ -211,6 +223,7 @@ export class Gateway {
   async stop(): Promise<void> {
     this.reminders.stop()
     for (const ws of this.clientWss.clients) ws.close(1012, 'gateway restarting')
+    for (const ws of this.linkWss.clients) ws.close(1012, 'gateway restarting')
     this.conversation.agent.close(1012, 'gateway restarting')
     for (const ws of this.agentWss.clients) ws.terminate()
     await Promise.all([this.clientServer, this.agentServer].map(server => new Promise<void>(resolve => (server ? server.close(() => resolve()) : resolve()))))
@@ -266,6 +279,7 @@ export class Gateway {
     if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
     if (route.startsWith(`${req.method} /v1/agent/papers/`)) return this.onAgentPapers(req, res, route)
     if (route.startsWith(`${req.method} /v1/agent/credential-requests`)) return this.onCredentialRequest(req, res, route)
+    if (route.startsWith(`${req.method} /v1/agent/browser-handoffs`)) return this.onBrowserHandoff(req, res, route)
     if (route.startsWith(`${req.method} /v1/agent/feeds`)) return this.onAgentFeeds(req, res, route)
     if (route === 'GET /v1/agent/history') return this.onAgentHistory(req, res)
     json(res, 404, { error: 'not found' })
@@ -358,6 +372,38 @@ export class Gateway {
       gone.signal,
     )
     this.log(`credential requested for ${origin} (${cardId})`)
+    const result = await outcome
+    if (!res.destroyed) json(res, 200, { cardId, ...result })
+  }
+
+  /**
+   * A tool in the agent asks the user to do something in its browser (feature "browser-input"):
+   * opens a browser card and answers when the user is done or skips it. Closing the request
+   * withdraws the card.
+   */
+  private async onBrowserHandoff(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    if (!this.browserd) return json(res, 404, { error: 'not_found', message: 'this server has no browser' })
+    if (route !== 'POST /v1/agent/browser-handoffs') return json(res, 404, { error: 'not found' })
+    let body: Record<string, unknown>
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>
+    } catch {
+      return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+    }
+    const text = (value: unknown, max: number) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined)
+    const reason = text(body.reason, 500)
+    if (!reason) return json(res, 400, { error: 'invalid', message: 'say what the user should do: "reason"' })
+    const url = text(body.url, 2000)
+    const toolCallId = text(body.toolCallId, 200)
+    const gone = new AbortController()
+    res.on('close', () => {
+      if (!res.writableFinished) gone.abort()
+    })
+    const { cardId, outcome } = this.conversation.requestBrowserHandoff(
+      { reason, ...(url && /^https?:\/\//.test(url) ? { url } : {}), ...(toolCallId ? { toolCallId } : {}) },
+      gone.signal,
+    )
+    this.log(`browser handoff asked (${cardId})`)
     const result = await outcome
     if (!res.destroyed) json(res, 200, { cardId, ...result })
   }
@@ -469,23 +515,82 @@ export class Gateway {
 
   private onClientUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const path = pathOf(req)
-    if (path !== '/v1/client' && !(path === '/v1/browser' && this.browserd)) return reject(socket, 404, 'Not Found')
+    if (path !== '/v1/client' && !((path === '/v1/browser' || path === '/v1/browser/link') && this.browserd)) return reject(socket, 404, 'Not Found')
     const token = bearer(req) ?? subprotocolToken(req)
     const deviceId = token ? this.store.authenticateDevice(token) : undefined
     if (!deviceId) return reject(socket, 401, 'Unauthorized')
-    if (path === '/v1/browser') return this.clientWss.handleUpgrade(req, socket, head, ws => this.onBrowserView(ws))
+    if (path === '/v1/browser') return this.clientWss.handleUpgrade(req, socket, head, ws => this.onBrowserView(ws, deviceId))
+    if (path === '/v1/browser/link') return this.linkWss.handleUpgrade(req, socket, head, ws => this.onBrowserLink(ws, deviceId))
     this.clientWss.handleUpgrade(req, socket, head, ws => this.onClientConnection(ws, deviceId))
   }
 
-  /** WS /v1/browser: the agent's browser, live, for as long as the device watches. */
-  private onBrowserView(ws: WebSocket): void {
-    const stop = this.browserd!.subscribe(
+  /**
+   * WS /v1/browser: the agent's browser, live, for as long as the device watches; and the user's
+   * input on it (BrowserClientMessage), relayed to browserd on the same connection.
+   */
+  private onBrowserView(ws: WebSocket, deviceId: string): void {
+    const view = this.browserd!.subscribe(
       event => {
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event))
       },
       () => ws.close(1011, 'browserd went away'),
     )
-    ws.on('close', stop)
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return
+      const text = data.toString()
+      if (text.length > 16_384) return
+      let message: Partial<BrowserClientMessage>
+      try {
+        message = JSON.parse(text) as Partial<BrowserClientMessage>
+      } catch {
+        return
+      }
+      // browserd checks each input in full; this only routes.
+      if (message.type === 'input' && typeof message.input === 'object' && message.input !== null) view.send('view.input', message.input as unknown as Record<string, unknown>)
+      else if (message.type === 'control' && typeof message.take === 'boolean') {
+        view.send('view.control', { take: message.take })
+        if (!message.take) this.conversation.finishBrowserHandoffs(deviceId)
+      }
+    })
+    ws.on('close', view.stop)
+    ws.on('error', () => {})
+  }
+
+  /**
+   * WS /v1/browser/link: the user's Chrome, through Circle's extension and the Circle app on that
+   * computer (circle-docs/chrome-extension.md). The first frame is the extension's hello; then
+   * frames are relayed both ways between the device and browserd without being read here.
+   */
+  private onBrowserLink(ws: WebSocket, deviceId: string): void {
+    let link: { send: (line: string) => void; stop: () => void } | undefined
+    const close = (code: number, reason: string) => {
+      if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(code, reason)
+    }
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return close(1003, 'text frames only')
+      const text = data.toString()
+      if (link) return link.send(text)
+      let hello: Partial<BrowserLinkFrame>
+      try {
+        hello = JSON.parse(text) as Partial<BrowserLinkFrame>
+      } catch {
+        return close(1003, 'send JSON')
+      }
+      if (hello.type !== 'hello') return close(1003, 'send hello first')
+      const { type: _type, ...fields } = hello
+      link = this.browserd!.link(
+        Object.fromEntries(Object.entries(fields).filter(([, v]) => typeof v === 'string').map(([k, v]) => [k, (v as string).slice(0, 300)])),
+        () => {
+          this.log(`the user's Chrome is linked (device ${deviceId})`)
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'ready' } satisfies BrowserLinkFrame))
+        },
+        line => {
+          if (ws.readyState === ws.OPEN) ws.send(line)
+        },
+        () => close(1011, 'browserd went away'),
+      )
+    })
+    ws.on('close', () => link?.stop())
     ws.on('error', () => {})
   }
 
@@ -547,7 +652,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
+        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser', 'browser-input', 'browser-link'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
       }
       const relay = this.options.e2e?.relay?.()
       if (relay) info.relay = relay
@@ -671,6 +776,7 @@ export class Gateway {
       )
     }
     if (route.startsWith(`${req.method} /v1/secrets`)) return this.onSecrets(req, res, route, deviceId)
+    if (route === 'GET /v1/browser/provider' || route === 'PUT /v1/browser/provider') return this.onBrowserProvider(req, res, route)
     const credentialAnswer = /^POST \/v1\/cards\/(card_[\w-]+)\/credential$/.exec(route)
     if (credentialAnswer) return this.onCredentialAnswer(req, res, credentialAnswer[1]!, deviceId)
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
@@ -701,6 +807,26 @@ export class Gateway {
       return json(res, 200, body)
     }
     json(res, 404, { error: 'not found' })
+  }
+
+  /** Which browser the agent uses (feature "browser-link"); browserd keeps the choice. */
+  private async onBrowserProvider(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    const browserd = this.browserd
+    if (!browserd) return json(res, 404, { error: 'not_found', message: 'this server has no browser' })
+    try {
+      if (route === 'GET /v1/browser/provider') return json(res, 200, await browserd.call<BrowserProviderInfo>('provider.get'))
+      let body: { provider?: unknown }
+      try {
+        body = (await readJson(req, 4096)) as { provider?: unknown }
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      if (body?.provider !== 'own' && body?.provider !== 'chrome') return json(res, 400, { error: 'invalid', message: 'provider must be "own" or "chrome"' })
+      return json(res, 200, await browserd.call<BrowserProviderInfo>('provider.set', { provider: body.provider }))
+    } catch (error) {
+      if (!(error instanceof BrowserdError)) throw error
+      return json(res, 503, { error: 'unavailable', message: error.message })
+    }
   }
 
   /** Site credentials: handed to browserd, never stored or logged here; only their metadata comes back. */
