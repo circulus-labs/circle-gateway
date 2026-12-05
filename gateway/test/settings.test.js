@@ -280,3 +280,33 @@ test('agents that predate settings keep working; settings report them as unsuppo
     await gw.stop()
   }
 })
+
+test('when to compact the conversation: one of the fixed points, sent to the agent, null for the default', async () => {
+  const gw = await startGateway()
+  try {
+    const agent = await fakeAgent(gw, { settings: true })
+    const { token } = await pair(gw)
+    await until(() => gw.gateway.conversation.status().state === 'idle')
+    let { body } = await api(gw, token, 'GET', '/v1/settings')
+    assert.equal(body.compactAt, undefined)
+
+    assert.equal((await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, compactAt: 123 })).status, 400)
+    const set = await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, compactAt: 400000 })
+    assert.equal(set.status, 200)
+    assert.equal(set.body.compactAt, 400000)
+    await until(() => agent.state.compaction?.thresholdTokens === 400000 && gw.gateway.conversation.status().state === 'idle')
+    const applies = agent.state.applies
+
+    // The same value again changes nothing.
+    ;({ body } = await api(gw, token, 'GET', '/v1/settings'))
+    await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, compactAt: 400000 })
+    assert.equal(agent.state.applies, applies)
+
+    const reset = await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, compactAt: null })
+    assert.equal(reset.status, 200)
+    assert.equal(reset.body.compactAt, undefined)
+    await until(() => agent.state.applies === applies + 1 && agent.state.compaction === undefined)
+  } finally {
+    await gw.stop()
+  }
+})

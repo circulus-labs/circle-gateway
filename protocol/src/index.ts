@@ -662,7 +662,17 @@ export interface ModelSettings {
   reasoning?: ReasoningEffort
   /** Keyed by route id. */
   providers: Record<string, CustomProvider>
+  /**
+   * When a long conversation is compacted (summarised to make room), in tokens: one of
+   * COMPACT_AT_TOKENS. Absent: the agent's default (80% of the model's context window). A model
+   * with a smaller window compacts before it fills up anyway.
+   */
+  compactAt?: CompactAtTokens
 }
+
+/** The points the user can pick for compacting the conversation. */
+export const COMPACT_AT_TOKENS = [300_000, 400_000, 500_000, 1_000_000] as const
+export type CompactAtTokens = (typeof COMPACT_AT_TOKENS)[number]
 
 export interface CredentialStatus {
   configured: boolean
@@ -692,6 +702,8 @@ export interface SettingsPatch {
   /** null: back to the model's default. */
   reasoning?: ReasoningEffort | null
   providers?: Record<string, CustomProvider | null>
+  /** null: back to the agent's default. */
+  compactAt?: CompactAtTokens | null
 }
 
 /** PUT /v1/settings/credentials/:name (auth). DELETE removes it. Both answer a CredentialStatus. */
@@ -773,6 +785,10 @@ export function parseSettingsPatch(value: unknown): SettingsPatch | { error: str
   if (value.reasoning !== undefined) {
     if (value.reasoning !== null && !REASONING_EFFORTS.includes(value.reasoning as ReasoningEffort)) return { error: `reasoning must be one of ${REASONING_EFFORTS.join(', ')}, or null` }
     patch.reasoning = value.reasoning as ReasoningEffort | null
+  }
+  if (value.compactAt !== undefined) {
+    if (value.compactAt !== null && !COMPACT_AT_TOKENS.includes(value.compactAt as CompactAtTokens)) return { error: `compactAt must be one of ${COMPACT_AT_TOKENS.join(', ')}, or null` }
+    patch.compactAt = value.compactAt as CompactAtTokens | null
   }
   if (value.providers !== undefined) {
     if (!isObject(value.providers)) return { error: 'providers must be an object' }

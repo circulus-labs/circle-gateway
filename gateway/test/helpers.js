@@ -209,6 +209,7 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         const changed = frame.params.hash !== state.settingsHash
         state.settingsHash = frame.params.hash
         state.settings = frame.params.providers
+        state.compaction = frame.params.compaction
         if (changed) state.applies += 1
         reply({ changed, restarting: changed })
         if (changed) restart()

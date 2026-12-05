@@ -572,10 +572,15 @@ export class Conversation {
     await this.deliverPendingCredentials()
     const hash = this.options.settings.agentHash()
     const routes = this.options.settings.agentRoutes()
-    // A fresh container has no settings file, which means no endpoints: nothing to restart for.
-    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0)) return 'ok'
+    const compaction = this.options.settings.agentCompaction()
+    // A fresh container has no settings file, which means no endpoints and the default compaction: nothing to restart for.
+    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0 && !compaction)) return 'ok'
     try {
-      const result = await this.agent.request<{ restarting?: boolean }>('circle/settings.apply', { hash, providers: routes }, SETTINGS_CALL_TIMEOUT_MS)
+      const result = await this.agent.request<{ restarting?: boolean }>(
+        'circle/settings.apply',
+        { hash, providers: routes, ...(compaction ? { compaction } : {}) },
+        SETTINGS_CALL_TIMEOUT_MS,
+      )
       this.log('sent the model endpoints to the agent')
       return result?.restarting ? 'restarting' : 'ok'
     } catch (error) {
