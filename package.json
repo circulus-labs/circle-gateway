@@ -2,7 +2,7 @@
   "name": "circle-gateway",
   "private": true,
   "description": "Circle gateway: the layer between Circle clients and each user's agent container.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@10.28.0",
   "engines": {

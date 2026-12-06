@@ -1,5 +1,5 @@
 // Plugins: the user's settings for the Circle dsh plugins in the agent (circle-plugins) that need no
-// account, such as 文献 (papers) and 日程 (reminders). Each can be turned off, and each tool set to
+// account, such as 文献 (papers) and 定时任务 (reminders). Each can be turned off, and each tool set to
 // allow / ask / deny, like a connector's tools. The gateway only keeps the settings; the plugin
 // reads them over the agent entry (`GET /v1/agent/plugins`) and enforces them before each call.
 //
@@ -61,13 +61,24 @@ export const PLUGIN_CATALOG: readonly CatalogEntry[] = [
   },
   {
     id: 'reminders',
-    name: '日程',
-    description: '帮你记提醒事项，到点提醒你',
+    name: '目标和定时任务',
+    description: '目标是你的待办，到点提醒你；定时任务是 Circle 自己到点在后台去做的事',
     tools: [
-      { name: 'reminders_list', title: '查看日程', description: '列出你的提醒事项', access: 'read', defaultPolicy: 'allow' },
-      { name: 'reminders_add', title: '添加日程', description: '新建一条提醒事项', access: 'write', defaultPolicy: 'allow' },
-      { name: 'reminders_update', title: '修改日程', description: '改时间、改内容或标为完成', access: 'write', defaultPolicy: 'allow' },
-      { name: 'reminders_delete', title: '删除日程', description: '删掉一条提醒事项，删了不能恢复', access: 'delete', defaultPolicy: 'ask' },
+      { name: 'reminders_list', title: '查看目标和定时任务', description: '列出你的待办和 Circle 的定时任务', access: 'read', defaultPolicy: 'allow' },
+      { name: 'reminders_add', title: '添加目标或定时任务', description: '给你加一条待办，或给 Circle 排一个定时任务', access: 'write', defaultPolicy: 'allow' },
+      { name: 'reminders_update', title: '修改目标或定时任务', description: '改时间、改内容、改重复或标为完成', access: 'write', defaultPolicy: 'allow' },
+      { name: 'reminders_delete', title: '删除目标或定时任务', description: '删掉一条待办或定时任务，删了不能恢复', access: 'delete', defaultPolicy: 'ask' },
+    ],
+    keys: [],
+  },
+  {
+    id: 'feeds',
+    name: '动态',
+    description: '按你的兴趣挑新闻和值得一看的东西，放进「动态」；定期根据对话更新你的画像（USER.md）',
+    tools: [
+      { name: 'feeds_list', title: '查看动态', description: '看最近的动态和你点过赞、隐藏过的', access: 'read', defaultPolicy: 'allow' },
+      { name: 'feeds_post', title: '发到动态', description: '把一条新闻或值得留着看的东西放进「动态」', access: 'write', defaultPolicy: 'allow' },
+      { name: 'feeds_refresh', title: '刷新动态', description: '现在就按你的兴趣找一轮新内容', access: 'write', defaultPolicy: 'allow' },
     ],
     keys: [],
   },

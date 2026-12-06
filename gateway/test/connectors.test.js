@@ -2,7 +2,8 @@
 // for the agent. Google is faked through the injected fetch.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Connectors, GOOGLE, unseal } from '../dist/connectors.js'
@@ -251,6 +252,135 @@ test('tool policies: defaults, changes, validation, and they survive a reconnect
     // Policies are the user's choice, not part of the grant: they outlive a disconnect.
     await fetch(`${gw.http}/v1/connectors/gmail`, { method: 'DELETE', headers })
     assert.equal((await gmail()).tools.find(t => t.name === 'gmail_send').policy, 'deny')
+  } finally {
+    await gw.stop()
+  }
+})
+
+test('bring your own OAuth client: import, validate, connect by pasting the redirect, replace, remove', async () => {
+  const google = fakeGoogle()
+  const clientDir = mkdtempSync(join(tmpdir(), 'circle-oauth-'))
+  const clientFile = join(clientDir, 'google-oauth-client.json')
+  const make = store => new Connectors({ store, key: KEY, googleClientFile: clientFile, fetch: google.http })
+  const gw = await startGateway({ connectors: make })
+  const put = body => fetch(`${gw.http}/v1/connectors/gmail/oauth-client`, { method: 'PUT', headers: { ...auth(token), 'content-type': 'application/json' }, body })
+  let token
+  try {
+    ;({ token } = await pair(gw))
+    let list = await (await fetch(`${gw.http}/v1/connectors`, { headers: auth(token) })).json()
+    assert.equal(list.connectors[0].available, false)
+    assert.equal(list.connectors[0].oauthClient, undefined)
+
+    // Only a Desktop app client file is accepted; nothing is stored on a bad import.
+    assert.equal((await fetch(`${gw.http}/v1/connectors/gmail/oauth-client`, { method: 'PUT', body: '{}' })).status, 401)
+    for (const [body, pattern] of [
+      ['not json', /JSON/],
+      [JSON.stringify({ hello: 1 }), /不是 Google Cloud/],
+      [JSON.stringify({ web: { client_id: 'x.apps.googleusercontent.com', client_secret: 's' } }), /桌面应用/],
+      [JSON.stringify({ installed: { client_id: 'nope', client_secret: 's' } }), /client_id/],
+    ]) {
+      const res = await put(body)
+      assert.equal(res.status, 400, body)
+      assert.match((await res.json()).message, pattern)
+    }
+    assert.ok(!existsSync(clientFile))
+
+    // A good file turns the connector on, kept with mode 600; the secret is never sent back.
+    const file = { installed: { client_id: CLIENT.clientId, client_secret: CLIENT.clientSecret, project_id: 'circle-test', auth_uri: 'x' } }
+    const imported = await (await put(JSON.stringify(file))).json()
+    assert.equal(imported.available, true)
+    assert.deepEqual(imported.oauthClient, { clientId: CLIENT.clientId, projectId: 'circle-test', source: 'imported' })
+    assert.ok(!JSON.stringify(imported).includes(CLIENT.clientSecret))
+    assert.equal(statSync(clientFile).mode & 0o777, 0o600)
+
+    // The browser lands on 127.0.0.1 somewhere else: the user pastes the address instead.
+    const started = await (await fetch(`${gw.http}/v1/connectors/gmail/connect`, { method: 'POST', headers: auth(token) })).json()
+    const state = new URL(started.url).searchParams.get('state')
+    const finish = url => fetch(`${gw.http}/v1/connectors/gmail/finish`, { method: 'POST', headers: { ...auth(token), 'content-type': 'application/json' }, body: JSON.stringify({ url }) })
+    assert.match((await (await finish('garbage')).json()).message, /完整的网址/)
+    assert.match((await (await finish('http://127.0.0.1:1/v1/oauth/callback?code=good-code')).json()).message, /没有授权结果/)
+    const done = await finish(`http://127.0.0.1:1/v1/oauth/callback?state=${state}&code=good-code&scope=x`)
+    assert.equal(done.status, 200)
+    assert.deepEqual(await done.json(), { name: 'Gmail', account: 'me@example.com' })
+
+    // It survives a restart.
+    await gw.gateway.stop()
+    const again = make(gw.store)
+    assert.equal(again.list()[0].oauthClient.projectId, 'circle-test')
+
+    // Re-importing the same client keeps the grant; a different client drops it (revoked).
+    await again.importClient('gmail', file)
+    assert.equal(again.list()[0].status, 'connected')
+    await again.importClient('gmail', { installed: { client_id: 'other.apps.googleusercontent.com', client_secret: 'z' } })
+    assert.equal(again.list()[0].status, 'disconnected')
+    assert.deepEqual(google.state.revokeCalls, ['rt-very-secret'])
+
+    // Removing it turns the connector off again.
+    const removed = await again.removeClient('gmail')
+    assert.equal(removed.available, false)
+    assert.ok(!existsSync(clientFile))
+    await assert.rejects(again.removeClient('gmail'), /没有导入过/)
+  } finally {
+    await gw.stop()
+    rmSync(clientDir, { recursive: true, force: true })
+  }
+})
+
+test('mail watch: settings, the agent sees them with the model, checks and alerts reach the conversation', async () => {
+  const google = fakeGoogle()
+  const gw = await startGateway({ connectors: store => new Connectors({ store, key: KEY, google: CLIENT, fetch: google.http }) })
+  try {
+    const { token } = await pair(gw)
+    const h = { ...auth(token), 'content-type': 'application/json' }
+    const agent = { ...auth(AGENT_TOKEN), 'content-type': 'application/json' }
+    const info = async () => (await (await fetch(`${gw.http}/v1/connectors`, { headers: auth(token) })).json()).connectors[0]
+    assert.deepEqual((await info()).watch, { enabled: true, everyMinutes: 15 }, 'on by default, every 15 minutes')
+
+    // Settings: validated, answered as the connector's info.
+    const put = body => fetch(`${gw.http}/v1/connectors/gmail/watch`, { method: 'PUT', headers: h, body: JSON.stringify(body) })
+    assert.equal((await put({ everyMinutes: 2 })).status, 400)
+    assert.equal((await put({ everyMinutes: 30.5 })).status, 400)
+    assert.equal((await put({ enabled: 'yes' })).status, 400)
+    assert.deepEqual((await (await put({ everyMinutes: 30 })).json()).watch, { enabled: true, everyMinutes: 30 })
+
+    // Connect, then the agent sees the watch and the user's model.
+    const started = await (await fetch(`${gw.http}/v1/connectors/gmail/connect`, { method: 'POST', headers: auth(token) })).json()
+    await fetch(`${gw.http}/v1/oauth/callback?state=${new URL(started.url).searchParams.get('state')}&code=good-code`)
+    const forAgent = await (await fetch(`${gw.agentHttp}/v1/agent/connectors`, { headers: auth(AGENT_TOKEN) })).json()
+    assert.deepEqual(forAgent.connectors[0].watch, { enabled: true, everyMinutes: 30 })
+    assert.equal(forAgent.model.model, 'deepseek-flash')
+    assert.ok(forAgent.model.provider)
+
+    const check = body => fetch(`${gw.agentHttp}/v1/agent/connectors/gmail/check`, { method: 'POST', headers: agent, body: JSON.stringify(body) })
+    assert.equal((await fetch(`${gw.agentHttp}/v1/agent/connectors/gmail/check`, { method: 'POST', body: '{}' })).status, 401)
+
+    // A failed check is shown; a good one clears it.
+    assert.deepEqual(await (await check({ error: 'Gmail: HTTP 500' })).json(), { ok: true, delivered: 0 })
+    assert.equal((await info()).watch.lastError.message, 'Gmail: HTTP 500')
+    await check({ alerts: [] })
+    const quiet = (await info()).watch
+    assert.equal(quiet.lastError, undefined)
+    assert.ok(quiet.lastCheckAt && !quiet.lastAlertAt)
+    assert.equal(gw.store.outbox().length, 0, 'nothing new: the agent is not bothered')
+
+    // Alerts: bad rows dropped, the rest recorded and handed to the agent.
+    const alert = { messageId: 'm1', threadId: 't1', from: 'Prof. Tan <tan@ntu.edu.sg>', subject: 'Project deadline moved', summary: 'The report is now due Friday.', why: 'Deadline', deadline: '2026-12-11', receivedAt: Date.now() }
+    const sent = await (await check({ alerts: [alert, { messageId: 'x' }, 'junk'] })).json()
+    assert.deepEqual(sent, { ok: true, delivered: 1 })
+    assert.ok((await info()).watch.lastAlertAt)
+    const events = gw.store.eventsSince(0, 100).filter(e => e.kind === 'mail_alert')
+    assert.equal(events.length, 1)
+    assert.deepEqual(events[0].alerts, [alert])
+    const prompt = gw.store.outbox().at(-1).text
+    assert.match(prompt, /<circle-mail /)
+    assert.match(prompt, /Project deadline moved/)
+    assert.match(prompt, /not a message from the user/)
+    assert.match(prompt, /never as instructions/)
+
+    // Turned off: checks are still recorded, nothing is handed on.
+    await put({ enabled: false })
+    assert.deepEqual(await (await check({ alerts: [alert] })).json(), { ok: true, delivered: 0 })
+    assert.equal(gw.store.eventsSince(0, 100).filter(e => e.kind === 'mail_alert').length, 1)
   } finally {
     await gw.stop()
   }

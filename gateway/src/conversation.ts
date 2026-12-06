@@ -10,14 +10,19 @@ import {
   checkCardResponse,
   type AgentStatus,
   type Attachment,
+  type BackgroundTask,
   type Card,
   type CardResponse,
+  type BrowserCard,
+  type BrowserHandoffOutcome,
+  type BrowserHandoffRequest,
   type CredentialCard,
   type ClientMessage,
   type ConversationEvent,
   type ErrorCode,
   type CredentialStatus,
   type ModelSettings,
+  type MailAlert,
   type Reminder,
   type ServerMessage,
   PROTOCOL_VERSION,
@@ -26,7 +31,21 @@ import { AgentHostErrors, AgentLink, RpcError, type JsonRpcId } from './agent-li
 import { parseModelRef } from './model-ref.js'
 import { SettingsError, type AgentCatalog, type ModelSettingsStore } from './settings.js'
 import type { NewEvent, OutboxItem, Store } from './store.js'
-import { approvalCard, dshResult, promptBlocks, questionCard, reminderPrompt, translateSessionEvent, type PendingTool, type PromptAttachment } from './translate.js'
+import {
+  approvalCard,
+  delegationDescription,
+  dshResult,
+  promptBlocks,
+  questionCard,
+  mailPrompt,
+  reminderPrompt,
+  SUBAGENT_TOOLS,
+  subagentResult,
+  taskPrompt,
+  translateSessionEvent,
+  type PendingTool,
+  type PromptAttachment,
+} from './translate.js'
 
 export interface ConversationOptions {
   store: Store
@@ -82,6 +101,10 @@ export class Conversation {
   /** Bumped whenever a new (re)initialization starts; stale ones stop early. */
   private readyGeneration = 0
   private readonly pendingTools = new Map<string, PendingTool>()
+  /** Descriptions of delegation calls (`subagent`) whose child has not started yet, oldest first. */
+  private readonly delegations: Array<string | undefined> = []
+  /** Subagents started from the main session that are still running, by child session id. */
+  private readonly background = new Map<string, BackgroundTask>()
   private flushing: Promise<void> | undefined
   private flushAgain = false
 
@@ -104,6 +127,8 @@ export class Conversation {
   // is answering right now.
   private readonly credentialWaiters = new Map<string, (outcome: CredentialOutcome) => void>()
   private readonly answeringCredential = new Set<string>()
+  // Browser cards (see requestBrowserHandoff): the tool call waiting on each.
+  private readonly browserWaiters = new Map<string, (outcome: BrowserHandoffOutcome) => void>()
 
   constructor(private readonly options: ConversationOptions) {
     this.store = options.store
@@ -118,13 +143,14 @@ export class Conversation {
       { keepaliveMs: options.keepaliveMs, log: options.log },
     )
     // Credential cards from before a restart: nothing polls for them any more.
-    for (const stored of this.store.openCards()) if (stored.card.kind === 'credential') this.closeCard(stored.card.id, 'aborted')
+    for (const stored of this.store.openCards()) if (stored.card.kind === 'credential' || stored.card.kind === 'browser') this.closeCard(stored.card.id, 'aborted')
   }
 
   status(): AgentStatus {
     const model = this.options.settings.get().model
     if (!this.agent.connected) return { state: 'offline', model }
-    const base = { model, ...(this.detail ? { detail: this.detail } : {}) }
+    const background = [...this.background.values()]
+    const base = { model, ...(this.detail ? { detail: this.detail } : {}), ...(background.length > 0 ? { background } : {}) }
     if (this.phase === 'ready') return { state: this.activity, ...base }
     return { state: this.phase, ...base }
   }
@@ -152,9 +178,14 @@ export class Conversation {
     if (this.activity === 'running') this.record({ kind: 'turn_end', outcome: 'aborted' })
     this.activity = 'idle'
     this.pendingTools.clear()
+    // Subagents live in the runtime process: they are gone with it.
+    for (const task of this.background.values()) this.record({ kind: 'subagent_finished', id: task.id, ...(task.description ? { description: task.description } : {}), outcome: 'aborted' })
+    this.background.clear()
+    this.delegations.length = 0
     for (const card of this.store.openCards()) {
       this.closeCard(card.card.id, 'aborted')
       if (card.card.kind === 'credential') this.settleCredential(card.card.id, { status: 'aborted' })
+      if (card.card.kind === 'browser') this.settleBrowser(card.card.id, { status: 'aborted' })
     }
     this.store.clearAllUndelivered()
   }
@@ -226,10 +257,32 @@ export class Conversation {
 
   private onAgentNotification(method: string, params: any): void {
     switch (method) {
-      case 'session.event':
-        if (params?.sessionId !== this.options.sessionId) return
-        for (const event of translateSessionEvent(params.event, this.pendingTools)) this.record(event)
+      case 'session.event': {
+        // A subagent's own session: not shown, but its tool calls are remembered so an approval
+        // card it asks for can show the call.
+        if (params?.sessionId !== this.options.sessionId) return void translateSessionEvent(params?.event, this.pendingTools)
+        const event = params.event
+        if (event?.type === 'tool/call' && SUBAGENT_TOOLS.has(String(event.data?.name))) this.delegations.push(delegationDescription(event.data?.arguments))
+        for (const translated of translateSessionEvent(event, this.pendingTools)) this.record(translated)
         return
+      }
+      case 'subagent.started': {
+        if (params?.parentSessionId !== this.options.sessionId || typeof params.childSessionId !== 'string') return
+        const description = this.delegations.shift()
+        const task: BackgroundTask = { id: params.childSessionId, ...(description ? { description } : {}), startedAt: Date.now() }
+        this.background.set(task.id, task)
+        this.record({ kind: 'subagent_started', id: task.id, ...(description ? { description } : {}) })
+        this.broadcastStatus()
+        return
+      }
+      case 'subagent.finished': {
+        if (params?.parentSessionId !== this.options.sessionId || typeof params.childSessionId !== 'string') return
+        const task = this.background.get(params.childSessionId)
+        this.background.delete(params.childSessionId)
+        this.record({ kind: 'subagent_finished', id: params.childSessionId, ...(task?.description ? { description: task.description } : {}), ...subagentResult(params) })
+        this.broadcastStatus()
+        return
+      }
       case 'session.status':
         if (params?.sessionId !== this.options.sessionId) return
         this.activity = params.status === 'running' ? 'running' : 'idle'
@@ -266,7 +319,7 @@ export class Conversation {
         })
         return
       default:
-        return // subagent.*, session.query.completed: not shown yet
+        return // session.query.completed: not shown
     }
   }
 
@@ -378,6 +431,10 @@ export class Conversation {
       this.closeCard(cardId, 'answered', response, peer.deviceId)
       return this.settleCredential(cardId, { status: 'cancelled' })
     }
+    if (stored.card.kind === 'browser') {
+      this.closeCard(cardId, 'answered', response, peer.deviceId)
+      return this.settleBrowser(cardId, response.action === 'done' ? { status: 'done', ...(response.note ? { note: response.note } : {}) } : { status: 'cancelled' })
+    }
     const result = dshResult(stored.card.kind, response)
     const delivered = this.agent.respond(JSON.parse(stored.rpcId) as JsonRpcId, result)
     this.closeCard(cardId, 'answered', response, peer.deviceId, delivered ? undefined : result)
@@ -433,6 +490,44 @@ export class Conversation {
     waiter?.(outcome)
   }
 
+  // ------------------------------------------------------------------ browser cards
+  //
+  // A tool in the agent needs the user to do something in its browser (a captcha, a phone check).
+  // It opens a card here and waits; the user takes the browser over in the 浏览器 panel and says
+  // done on the card, or hands the browser back there (finishBrowserHandoffs).
+
+  /** Opens a browser card. `outcome` settles when the user is done or skips it, the agent stops waiting, or the runtime restarts. */
+  requestBrowserHandoff(request: BrowserHandoffRequest, signal: AbortSignal): { cardId: string; outcome: Promise<BrowserHandoffOutcome> } {
+    const card: BrowserCard = { id: newCardId(), kind: 'browser', createdAt: Date.now(), ...request }
+    this.store.putCard({ card, rpcId: JSON.stringify(`browser:${card.id}`), status: 'open' })
+    this.record({ kind: 'card', card })
+    const outcome = new Promise<BrowserHandoffOutcome>(resolve => this.browserWaiters.set(card.id, resolve))
+    const withdraw = () => {
+      if (!this.browserWaiters.has(card.id) || this.store.getCard(card.id)?.status !== 'open') return
+      this.closeCard(card.id, 'canceled')
+      this.settleBrowser(card.id, { status: 'aborted' })
+    }
+    if (signal.aborted) withdraw()
+    else signal.addEventListener('abort', withdraw, { once: true })
+    void outcome.then(() => signal.removeEventListener('abort', withdraw))
+    return { cardId: card.id, outcome }
+  }
+
+  /** The user handed the browser back from the live view: that answers every open browser card. */
+  finishBrowserHandoffs(deviceId?: string): void {
+    for (const stored of this.store.openCards()) {
+      if (stored.card.kind !== 'browser') continue
+      this.closeCard(stored.card.id, 'answered', { action: 'done' }, deviceId)
+      this.settleBrowser(stored.card.id, { status: 'done' })
+    }
+  }
+
+  private settleBrowser(cardId: string, outcome: BrowserHandoffOutcome): void {
+    const waiter = this.browserWaiters.get(cardId)
+    this.browserWaiters.delete(cardId)
+    waiter?.(outcome)
+  }
+
   private async onAbort(peer: ClientPeer): Promise<void> {
     if (!this.agent.connected || this.phase !== 'ready') return this.sendError(peer, 'agent_unavailable', 'the agent is not running')
     // The interrupted turn is recorded as turn_end { outcome: 'aborted' } when the runtime exits.
@@ -477,10 +572,15 @@ export class Conversation {
     await this.deliverPendingCredentials()
     const hash = this.options.settings.agentHash()
     const routes = this.options.settings.agentRoutes()
-    // A fresh container has no settings file, which means no endpoints: nothing to restart for.
-    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0)) return 'ok'
+    const compaction = this.options.settings.agentCompaction()
+    // A fresh container has no settings file, which means no endpoints and the default compaction: nothing to restart for.
+    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0 && !compaction)) return 'ok'
     try {
-      const result = await this.agent.request<{ restarting?: boolean }>('circle/settings.apply', { hash, providers: routes }, SETTINGS_CALL_TIMEOUT_MS)
+      const result = await this.agent.request<{ restarting?: boolean }>(
+        'circle/settings.apply',
+        { hash, providers: routes, ...(compaction ? { compaction } : {}) },
+        SETTINGS_CALL_TIMEOUT_MS,
+      )
       this.log('sent the model endpoints to the agent')
       return result?.restarting ? 'restarting' : 'ok'
     } catch (error) {
@@ -597,12 +697,25 @@ export class Conversation {
   // ------------------------------------------------------------------ reminders
 
   /**
-   * A timed reminder came due: record it for every device and hand it to the agent through the
-   * outbox (so it waits there while the agent is away), which tells the user in its own words.
+   * A timed reminder came due (or the user started a scheduled task by hand, `manual`): record it
+   * for every device and hand it to the agent through the outbox (so it waits there while the agent
+   * is away). A reminder is told to the user in the agent's own words; a task is run in the
+   * background and reported.
    */
-  remind(reminder: Reminder, now = Date.now()): void {
+  remind(reminder: Reminder, now = Date.now(), manual = false): void {
     const event = this.record({ kind: 'reminder_due', reminder })
-    this.store.enqueuePrompt({ clientId: `reminder:${reminder.id}:${reminder.dueAt ?? now}`, text: reminderPrompt(reminder, now), seq: event.seq, attachments: [] })
+    const text = reminder.task ? taskPrompt(reminder, now, manual) : reminderPrompt(reminder, now)
+    this.store.enqueuePrompt({ clientId: `reminder:${reminder.id}:${reminder.firedAt ?? reminder.dueAt ?? now}`, text, seq: event.seq, attachments: [] })
+    void this.flushOutbox()
+  }
+
+  /**
+   * The mail watch found mail worth the user's attention: record it for every device and hand it
+   * to the agent like a reminder, to tell the user in its own words.
+   */
+  mailAlert(connector: string, alerts: MailAlert[], now = Date.now()): void {
+    const event = this.record({ kind: 'mail_alert', connector, alerts })
+    this.store.enqueuePrompt({ clientId: `mail:${connector}:${event.seq}`, text: mailPrompt(alerts, now), seq: event.seq, attachments: [] })
     void this.flushOutbox()
   }
 

@@ -21,7 +21,7 @@ export async function until(check, timeoutMs = 5000) {
  * `connectors`: optional factory `store => Connectors` (the default has no OAuth client).
  * `configFile`: a config.json to import on start.
  */
-export async function startGateway({ dir, connectors, configFile, browserAdminSocket } = {}) {
+export async function startGateway({ dir, connectors, configFile, browserAdminSocket, e2e, feedWelcome = false } = {}) {
   const dataDir = dir ?? mkdtempSync(join(tmpdir(), 'circle-gw-'))
   const store = new Store(join(dataDir, 'gateway.db'))
   const lines = []
@@ -35,9 +35,11 @@ export async function startGateway({ dir, connectors, configFile, browserAdminSo
     agent: { host: '127.0.0.1', port: 0 },
     version: 'test',
     keepaliveMs: 0,
+    feedWelcome,
     ...(connectors ? { connectors: connectors(store) } : {}),
     ...(configFile ? { configFile } : {}),
     ...(browserAdminSocket ? { browserAdminSocket } : {}),
+    ...(e2e ? { e2e } : {}),
     log: line => lines.push(line),
   })
   const urls = await gateway.start()
@@ -166,6 +168,25 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
           say(`approval ${answer.outcome}`)
         } else if (text === 'hang') {
           return // stays running until restarted
+        } else if (text === 'delegate' || text.includes('<circle-task')) {
+          // Like dsh-tool-subagent: the call returns at once, the child runs in its own session and
+          // its end is a notification; the parent then reports in a new turn.
+          const child = `child-${state.queries.length}`
+          event('tool/call', { turn: 1, step: 1, callId: `d${state.queries.length}`, name: 'subagent', arguments: JSON.stringify({ description: 'Look up the weather', prompt: 'Find the forecast' }) })
+          notify('subagent.started', { parentSessionId: 'main', childSessionId: child })
+          event('tool/result', { turn: 1, step: 1, message: { id: 't', role: 'tool', toolCallId: `d${state.queries.length}`, content: [{ type: 'text', text: `started subagent ${child}` }] } })
+          say('Started it in the background.')
+          event('turn/end', { turn: 1, reason: { kind: 'completed' } })
+          notify('session.status', { sessionId: 'main', status: 'idle' })
+          // The child's own tool call: not shown, but remembered for its approval cards.
+          notify('session.event', { sessionId: child, event: { type: 'tool/call', seq: 0, time: Date.now(), data: { turn: 1, step: 1, callId: `${child}-c`, name: 'web_fetch', arguments: '{"url":"https://weather.example"}' } } })
+          await new Promise(r => setTimeout(r, state.delegateMs ?? 50))
+          notify('subagent.finished', { provider: 'spawn', agentId: child, parentSessionId: 'main', childSessionId: child, status: 'ok', stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Sunny, 31°C.' }] })
+          notify('session.status', { sessionId: 'main', status: 'running' })
+          say('The forecast is sunny, 31°C.')
+          event('turn/end', { turn: 2, reason: { kind: 'completed' } })
+          notify('session.status', { sessionId: 'main', status: 'idle' })
+          return
         } else {
           event('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: '{"path":"a"}' })
           event('tool/result', { turn: 1, step: 1, message: { id: 't', role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'file a' }] } })
@@ -188,6 +209,7 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         const changed = frame.params.hash !== state.settingsHash
         state.settingsHash = frame.params.hash
         state.settings = frame.params.providers
+        state.compaction = frame.params.compaction
         if (changed) state.applies += 1
         reply({ changed, restarting: changed })
         if (changed) restart()

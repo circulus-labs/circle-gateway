@@ -5,7 +5,8 @@
 //   device ── WS /v2/device?agent=<id>  (subprotocols RELAY_SUBPROTOCOL + RELAY_AUTH_PREFIX<relay token>)
 //      binary frames: one Noise message each (first the two handshake messages, then transport)
 //      text frames from the relay: RelayToDevice
-//   agent  ── WS /v2/agent              (Authorization: Bearer <agent credential>)
+//   agent  ── WS /v2/agent              (Authorization: Bearer <agent credential>, or the header
+//                                       x-circle-agent-auth: key and an answer to the challenge)
 //      binary frames: [16-byte connection id][Noise message]
 //      text frames: RelayToAgent / AgentToRelay
 import { fromBase64Url } from './encoding.js'
@@ -38,6 +39,8 @@ export type RelayToDevice =
 
 export type RelayToAgent =
   | { type: 'hello'; agentId: string }
+  /** To an agent that authenticates with its own key: sign this, then `hello` follows. */
+  | { type: 'challenge'; nonce: string }
   /** A device connection; `device` is its relay id (a pending one when `pairing`). */
   | { type: 'open'; conn: string; device: string; pairing: boolean }
   | { type: 'close'; conn: string }

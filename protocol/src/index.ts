@@ -47,6 +47,20 @@ export interface AgentStatus {
   detail?: string
   /** Model as `provider/model`. */
   model?: string
+  /**
+   * Background work the agent delegated (subagents) that is still running. Absent when none: the
+   * conversation is free while they run, and each one reports back when it ends.
+   */
+  background?: BackgroundTask[]
+}
+
+/** A subagent the agent started from the main conversation; see `subagent_started`. */
+export interface BackgroundTask {
+  /** The child session id. */
+  id: string
+  /** The agent's short description of the work, when it gave one. */
+  description?: string
+  startedAt: number
 }
 
 // ---------------------------------------------------------------------------
@@ -109,7 +123,23 @@ export interface CredentialCard extends CardBase {
   toolCallId?: string
 }
 
-export type Card = QuestionCard | ApprovalCard | CredentialCard
+/**
+ * The agent asks the user to do something in its browser themselves (feature "browser-input"):
+ * log in past a captcha or a phone check, pick something only they can. The user opens the
+ * 浏览器 panel, takes the browser over, and answers `done` (or hands the browser back there,
+ * which answers it too); `cancel` skips it. The tool waits until then.
+ */
+export interface BrowserCard extends CardBase {
+  kind: 'browser'
+  /** What the agent needs done, in its words. */
+  reason: string
+  /** The page the browser is on, when the agent knows. */
+  url?: string
+  /** The tool call waiting for it. */
+  toolCallId?: string
+}
+
+export type Card = QuestionCard | ApprovalCard | CredentialCard | BrowserCard
 export type CardKind = Card['kind']
 
 export interface QuestionAnswer {
@@ -127,6 +157,8 @@ export type CardResponse =
   | { action: 'cancel' } // any card: dismiss without answering
   /** Credential cards, set by the server once the login reached browserd: the handle the agent got, never the values. */
   | { action: 'provided'; secretId: string; saved: boolean }
+  /** Browser cards: the user did it. `note`: anything they want to tell the agent. */
+  | { action: 'done'; note?: string }
 
 /**
  * - answered: someone answered it (on any device)
@@ -200,6 +232,27 @@ export type ConversationEvent = EventBase &
      * message while the agent is away), which tells the user in its own words.
      */
     | { kind: 'reminder_due'; reminder: Reminder }
+    /**
+     * A connector's watch found new mail worth the user's attention (Gmail's 主动查看新邮件). The
+     * gateway also hands it to the agent, which tells the user in its own words.
+     */
+    | { kind: 'mail_alert'; connector: string; alerts: MailAlert[] }
+    /**
+     * The agent handed work to a subagent that runs in the background (dsh's `subagent` /
+     * `subagent_fork` tools); the conversation stays free meanwhile. `id` is the child session.
+     */
+    | { kind: 'subagent_started'; id: string; description?: string }
+    /**
+     * That background work ended. `summary` is the start of the subagent's last answer (up to
+     * SUBAGENT_SUMMARY_LIMIT characters); the agent itself then reports to the user in a new turn.
+     */
+    | {
+        kind: 'subagent_finished'
+        id: string
+        description?: string
+        outcome: 'completed' | 'error' | 'aborted' | 'other'
+        summary?: string
+      }
     | {
         kind: 'notice'
         level: 'info' | 'warning'
@@ -212,6 +265,8 @@ export type ConversationEvent = EventBase &
   )
 
 export type ConversationEventKind = ConversationEvent['kind']
+
+export const SUBAGENT_SUMMARY_LIMIT = 600
 
 /**
  * - backlog_dropped: some agent updates were lost while the gateway was disconnected (`count`)
@@ -287,6 +342,8 @@ export type ServerMessage =
   | { type: 'settings'; settings: ModelSettings & { lastError?: string } }
   /** The paper library (papers, notes or translations) changed. Not history: refetch GET /v1/papers. */
   | { type: 'papers_changed' }
+  /** The 动态 feed changed (new items, a like, a refresh started or ended). Not history: refetch GET /v1/feeds. */
+  | { type: 'feeds_changed' }
   | { type: 'error'; code: ErrorCode; message: string }
   | { type: 'pong' }
 
@@ -309,16 +366,27 @@ export interface InfoResponse {
    * when listed. Absent on older gateways, which means none.
    */
   features?: Feature[]
+  /**
+   * Home mode: the relay other devices reach this agent through, and whether the agent is
+   * connected to it now. For the client on the agent's own machine, which itself uses loopback.
+   */
+  relay?: { url: string; connected: boolean }
 }
 
 /**
- * - reminders: the user's reminders (GET /v1/reminders …), the 日程 panel
+ * - reminders: the user's reminders (GET /v1/reminders …): the 目标 panel shows the user's to-dos,
+ *   the 定时任务 panel the agent's scheduled tasks (reminders with a task, with the tasks feature)
  * - settings: model settings (GET/PATCH /v1/settings, provider keys, GET /v1/models), the 模型 settings pane
  * - papers: the paper library the agent keeps (GET /v1/papers …), the 文献 panel
  * - plugins: the agent's Circle plugins, their switches and tool permissions (GET /v1/plugins …),
  *   the 插件 settings pane
+ * - e2e-pairing: home mode, the agent's own Mac on the loopback entry asks for a pairing code for a
+ *   device that comes through the relay (POST /v1/e2e/pairing), the 添加设备 settings section
+ * - tasks: reminders can carry a `task` the agent runs in the background when they come due, and
+ *   repeat (`repeat`); POST /v1/reminders/:id/run runs one now
+ * - feeds: the 动态 feed the agent curates for the user (GET /v1/feeds …), the 动态 panel
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds'
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
@@ -372,8 +440,16 @@ export interface ConnectorInfo {
   name: string
   description: string
   provider: 'google'
-  /** False when the server has no OAuth app for this provider, so it cannot be connected. */
+  /**
+   * False when the server has no OAuth app for this provider, so it cannot be connected. Circle has
+   * no shared Google app: each user creates their own in Google Cloud and imports it
+   * (PUT /v1/connectors/:id/oauth-client).
+   */
   available: boolean
+  /** The provider's OAuth app this server uses, when it has one. */
+  oauthClient?: OAuthClientInfo
+  /** For connectors that can watch for new mail (Gmail): whether and how often the agent checks. */
+  watch?: MailWatch
   /** `expired`: the grant stopped working (revoked, or a test-mode app's 7-day limit); connect again. */
   status: 'disconnected' | 'connected' | 'expired'
   /** Account the connector acts as, e.g. the Gmail address. */
@@ -382,6 +458,62 @@ export interface ConnectorInfo {
   /** Connected, but the grant predates permissions newer tools need: connect again to use them. */
   outdated?: boolean
   tools: ConnectorTool[]
+}
+/**
+ * The agent checks the inbox on its own every `everyMinutes` (only listing new messages: no model
+ * call unless something new came) and tells the user about mail that matters.
+ */
+export interface MailWatch {
+  enabled: boolean
+  everyMinutes: number
+  lastCheckAt?: number
+  /** When the last check found something worth telling. */
+  lastAlertAt?: number
+  /** The last check failed: why, and when. Cleared by the next good check. */
+  lastError?: { message: string; at: number }
+}
+export const MAIL_WATCH_DEFAULT_MINUTES = 15
+export const MAIL_WATCH_MIN_MINUTES = 5
+export const MAIL_WATCH_MAX_MINUTES = 24 * 60
+/** PUT /v1/connectors/:id/watch (auth): change the watch; answers the updated ConnectorInfo. */
+export interface MailWatchRequest {
+  enabled?: boolean
+  everyMinutes?: number
+}
+
+/** One message the watch picked for the user. Written by the agent's model from the mail itself. */
+export interface MailAlert {
+  messageId: string
+  threadId?: string
+  from: string
+  subject: string
+  receivedAt?: number
+  /** One or two sentences: what it is. */
+  summary: string
+  /** Very short: why the user should look now (needs a reply, a deadline, a bill...). */
+  why?: string
+  /** A date or time in the mail the user must act by, as written or as YYYY-MM-DD[THH:MM]. */
+  deadline?: string
+}
+export const MAIL_ALERT_LIMIT = 10
+
+/**
+ * POST /v1/agent/connectors/:id/check (agent credential): the agent reports one watch check:
+ * `error` when it failed, else the alerts (often none). Alerts become a `mail_alert` event and a
+ * message to the agent.
+ */
+export interface AgentMailCheck {
+  error?: string
+  alerts?: MailAlert[]
+}
+
+/** Which OAuth app a connector authorizes with (never the secret). */
+export interface OAuthClientInfo {
+  clientId: string
+  /** The Google Cloud project, when the imported file names it. */
+  projectId?: string
+  /** `imported`: the user's own app, sent from a client, removable. `server`: set by the server's operator. */
+  source: 'imported' | 'server'
 }
 export interface ConnectorsResponse {
   connectors: ConnectorInfo[]
@@ -396,13 +528,34 @@ export interface ConnectResponse {
   expiresAt: number
 }
 
+/**
+ * PUT /v1/connectors/:id/oauth-client (auth): the body is the JSON file Google Cloud Console
+ * downloads for an OAuth client of type "Desktop app" (`{"installed": {...}}`). It applies to every
+ * connector of the same provider; grants made with a previous app are disconnected. Answers the
+ * updated ConnectorInfo. DELETE removes an imported app (and disconnects its grants).
+ */
+export type OAuthClientFile = Record<string, unknown>
+
+/**
+ * POST /v1/connectors/:id/finish (auth): when the browser could not reach the server's callback
+ * (it runs on another machine, e.g. a phone), the user pastes the address the browser ended up on.
+ * Answers ConnectorFinished.
+ */
+export interface ConnectorFinishRequest {
+  url: string
+}
+export interface ConnectorFinished {
+  name: string
+  account: string
+}
+
 /** PUT /v1/connectors/:id/tools/:tool (auth): change one tool's policy; answers the updated ConnectorInfo. */
 export interface ToolPolicyRequest {
   policy: ToolPolicy
 }
 
 /**
- * A Circle dsh plugin in the agent (circle-plugins), e.g. 文献 (papers) or 日程 (reminders). Unlike
+ * A Circle dsh plugin in the agent (circle-plugins), e.g. 文献 (papers) or 目标和定时任务 (reminders). Unlike
  * a connector it needs no account; the user can turn it off, and set each tool like a connector's.
  * Its tools use the same shape as a connector's (`access`, `policy`, `defaultPolicy`).
  */
@@ -509,7 +662,17 @@ export interface ModelSettings {
   reasoning?: ReasoningEffort
   /** Keyed by route id. */
   providers: Record<string, CustomProvider>
+  /**
+   * When a long conversation is compacted (summarised to make room), in tokens: one of
+   * COMPACT_AT_TOKENS. Absent: the agent's default (80% of the model's context window). A model
+   * with a smaller window compacts before it fills up anyway.
+   */
+  compactAt?: CompactAtTokens
 }
+
+/** The points the user can pick for compacting the conversation. */
+export const COMPACT_AT_TOKENS = [300_000, 400_000, 500_000, 1_000_000] as const
+export type CompactAtTokens = (typeof COMPACT_AT_TOKENS)[number]
 
 export interface CredentialStatus {
   configured: boolean
@@ -539,6 +702,8 @@ export interface SettingsPatch {
   /** null: back to the model's default. */
   reasoning?: ReasoningEffort | null
   providers?: Record<string, CustomProvider | null>
+  /** null: back to the agent's default. */
+  compactAt?: CompactAtTokens | null
 }
 
 /** PUT /v1/settings/credentials/:name (auth). DELETE removes it. Both answer a CredentialStatus. */
@@ -621,6 +786,10 @@ export function parseSettingsPatch(value: unknown): SettingsPatch | { error: str
     if (value.reasoning !== null && !REASONING_EFFORTS.includes(value.reasoning as ReasoningEffort)) return { error: `reasoning must be one of ${REASONING_EFFORTS.join(', ')}, or null` }
     patch.reasoning = value.reasoning as ReasoningEffort | null
   }
+  if (value.compactAt !== undefined) {
+    if (value.compactAt !== null && !COMPACT_AT_TOKENS.includes(value.compactAt as CompactAtTokens)) return { error: `compactAt must be one of ${COMPACT_AT_TOKENS.join(', ')}, or null` }
+    patch.compactAt = value.compactAt as CompactAtTokens | null
+  }
   if (value.providers !== undefined) {
     if (!isObject(value.providers)) return { error: 'providers must be an object' }
     patch.providers = {}
@@ -660,9 +829,24 @@ export interface Reminder {
   createdAt: number
   updatedAt: number
   createdBy: 'user' | 'agent'
-  /** When the gateway told the agent this reminder was due. Cleared when `dueAt` changes. */
+  /**
+   * When the gateway last told the agent this reminder was due. A reminder is waiting to fire while
+   * `firedAt` is absent or earlier than `dueAt` (a repeating one moves `dueAt` on when it fires).
+   */
   firedAt?: number
+  /**
+   * A scheduled task (feature `tasks`): what the agent should do when the reminder comes due. The
+   * agent runs it in the background (a subagent) and reports the result in the conversation. A
+   * one-off task is marked completed when it fires; a repeating one moves on to its next time.
+   * Clients list reminders with a task as the agent's 定时任务, the rest as the user's 目标 (to-dos).
+   */
+  task?: string
+  /** Repeats (needs `dueAt`): when it fires, `dueAt` moves to the next occurrence in the gateway's time zone. */
+  repeat?: ReminderRepeat
 }
+
+export type ReminderRepeat = 'daily' | 'weekdays' | 'weekly' | 'monthly'
+export const REMINDER_REPEATS: readonly ReminderRepeat[] = ['daily', 'weekdays', 'weekly', 'monthly']
 
 /**
  * POST /v1/reminders (auth) creates one (`title` required) and answers it (201); PATCH
@@ -676,6 +860,10 @@ export interface ReminderInput {
   dueDate?: string | null
   dueAt?: number | null
   completed?: boolean
+  /** `null` clears it (the reminder stops being a task). */
+  task?: string | null
+  /** `null` clears it. Needs a `dueAt` (given here or already on the reminder). */
+  repeat?: ReminderRepeat | null
 }
 
 /** GET /v1/reminders (auth): every open reminder, then the most recently completed ones. */
@@ -685,6 +873,7 @@ export interface RemindersResponse {
 
 export const REMINDER_TITLE_LIMIT = 500
 export const REMINDER_NOTES_LIMIT = 4000
+export const REMINDER_TASK_LIMIT = 4000
 
 /** Validates a reminder body. `create` requires a title. Returns an error string instead of throwing. */
 export function parseReminderInput(value: unknown, mode: 'create' | 'update'): ReminderInput | { error: string } {
@@ -713,6 +902,16 @@ export function parseReminderInput(value: unknown, mode: 'create' | 'update'): R
     if (typeof value.completed !== 'boolean') return { error: 'completed must be true or false' }
     input.completed = value.completed
   }
+  if (value.task !== undefined) {
+    if (value.task !== null && typeof value.task !== 'string') return { error: 'task must be a string or null' }
+    if (typeof value.task === 'string' && value.task.length > REMINDER_TASK_LIMIT) return { error: `task can be up to ${REMINDER_TASK_LIMIT} characters` }
+    input.task = typeof value.task === 'string' && value.task.trim() !== '' ? value.task.trim() : null
+  }
+  if (value.repeat !== undefined) {
+    if (value.repeat !== null && !REMINDER_REPEATS.includes(value.repeat as ReminderRepeat)) return { error: `repeat must be one of ${REMINDER_REPEATS.join(', ')} or null` }
+    input.repeat = value.repeat as ReminderRepeat | null
+  }
+  if (typeof input.repeat === 'string' && (input.dueDate !== undefined && input.dueDate !== null)) return { error: 'repeat needs a time (dueAt), not a day' }
   return input
 }
 
@@ -823,6 +1022,136 @@ export function parsePaperDocumentInput(value: unknown): PaperDocumentInput | { 
   return { title: value.title.trim(), content: value.content }
 }
 
+// ---------------------------------------------------------------------------
+// Feeds (动态): things the agent picked for the user, mostly news on their interests (circle-plugins'
+// @circle/dsh-feeds). The agent writes them through the agent entry, on a timer or whenever it
+// comes across something worth showing ("callback"); devices read them, like or hide them, and ask
+// for a refresh. Kept here so devices can browse while the agent is away.
+// ---------------------------------------------------------------------------
+
+/**
+ * - news: an article from the web, picked for the user's interests
+ * - note: something the agent wants the user to see that is not an article (a deadline it noticed
+ *   in an email, the result of background work worth keeping, a tip)
+ */
+export type FeedKind = 'news' | 'note'
+export const FEED_KINDS: readonly FeedKind[] = ['news', 'note']
+
+export interface FeedItem {
+  /** `feed_…`, assigned by the gateway. */
+  id: string
+  kind: FeedKind
+  title: string
+  /** A few sentences in the user's language. */
+  summary: string
+  url?: string
+  /** Publisher or site, e.g. "The Verge". */
+  source?: string
+  /** The interest it was picked for, e.g. "AI 安全". */
+  topic?: string
+  /** Why the agent thinks the user cares, one short line. */
+  reason?: string
+  /** The image's bytes are at GET /v1/feeds/:id/image. */
+  image?: { mimeType: string; width?: number; height?: number }
+  publishedAt?: number
+  createdAt: number
+  liked: boolean
+}
+
+/** GET /v1/feeds?before=<createdAt>&limit=<n> (auth): newest first; hidden items are left out. */
+export interface FeedsResponse {
+  items: FeedItem[]
+  /** More, older items exist (page with `before` = the last item's `createdAt`). */
+  more: boolean
+  state: FeedState
+}
+
+/** How the agent's feed work is going. */
+export interface FeedState {
+  /** The agent is fetching new items right now. */
+  refreshing: boolean
+  lastRefreshAt?: number
+  /** A device asked for a refresh at this time and the agent has not done it yet. */
+  refreshRequestedAt?: number
+  /** Why the last refresh produced nothing, for the client to explain: `no_profile`, `no_model`, `search_failed`, … */
+  lastError?: { code: string; message: string; at: number }
+  /** When the agent last updated the user profile (USER.md) the feed is picked by. */
+  profiledAt?: number
+}
+
+/** PATCH /v1/feeds/:id (auth). */
+export interface FeedPatch {
+  liked?: boolean
+  /** Hide it from the feed for good (the agent also learns from it). */
+  hidden?: boolean
+}
+
+/** One item the agent posts (POST /v1/agent/feeds { items }). */
+export interface FeedItemInput {
+  kind?: FeedKind
+  title: string
+  summary: string
+  url?: string
+  source?: string
+  topic?: string
+  reason?: string
+  publishedAt?: number
+}
+
+export const FEED_TITLE_LIMIT = 300
+export const FEED_SUMMARY_LIMIT = 2000
+export const FEED_IMAGE_LIMIT = 3 * 1024 * 1024
+export const FEED_POST_LIMIT = 30
+
+export function parseFeedItemInput(value: unknown): FeedItemInput | { error: string } {
+  if (!isObject(value)) return { error: 'each item must be a JSON object' }
+  const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined)
+  const title = text(value.title, FEED_TITLE_LIMIT)
+  const summary = text(value.summary, FEED_SUMMARY_LIMIT)
+  if (!title) return { error: 'title must be a non-empty string' }
+  if (!summary) return { error: 'summary must be a non-empty string' }
+  if (value.kind !== undefined && !FEED_KINDS.includes(value.kind as FeedKind)) return { error: `kind must be one of ${FEED_KINDS.join(', ')}` }
+  const input: FeedItemInput = { title, summary, ...(value.kind ? { kind: value.kind as FeedKind } : {}) }
+  if (value.url !== undefined && value.url !== null) {
+    if (typeof value.url !== 'string' || !/^https?:\/\/[^\s]+$/i.test(value.url.trim()) || value.url.length > 2000) return { error: 'url must be an http(s) link' }
+    input.url = value.url.trim()
+  }
+  const source = text(value.source, 100)
+  const topic = text(value.topic, 60)
+  const reason = text(value.reason, 300)
+  if (source) input.source = source
+  if (topic) input.topic = topic
+  if (reason) input.reason = reason
+  if (value.publishedAt !== undefined && value.publishedAt !== null) {
+    if (!Number.isSafeInteger(value.publishedAt) || (value.publishedAt as number) <= 0) return { error: 'publishedAt must be epoch milliseconds' }
+    input.publishedAt = value.publishedAt as number
+  }
+  return input
+}
+
+/** The agent's report on its feed work (PUT /v1/agent/feeds/state). */
+export interface FeedStatePatch {
+  refreshing?: boolean
+  /** A refresh finished (successfully or not) at this time. */
+  lastRefreshAt?: number
+  lastError?: { code: string; message: string } | null
+  profiledAt?: number
+}
+
+/**
+ * GET /v1/agent/feeds/state: the feed state plus what the agent needs to do its feed work: the
+ * model the user picked (as a dsh route) and how far the profile has read the conversation.
+ */
+export interface AgentFeedState extends FeedState {
+  model: { provider: string; model: string; reasoning?: string }
+}
+
+/** GET /v1/agent/history?since=<seq>&limit=<n>: the conversation's words, for the profile (USER.md). */
+export interface AgentHistoryResponse {
+  messages: Array<{ seq: number; time: number; role: 'user' | 'assistant'; text: string }>
+  latestSeq: number
+}
+
 /** A real calendar day written as YYYY-MM-DD. */
 export function isCalendarDate(text: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text)
@@ -904,6 +1233,9 @@ export function parseCardResponse(value: unknown): CardResponse | { error: strin
     case 'reject':
     case 'cancel':
       return { action: value.action }
+    case 'done':
+      if (value.note !== undefined && (typeof value.note !== 'string' || value.note.length > 1000)) return { error: 'done.note must be text of at most 1000 characters' }
+      return value.note?.trim() ? { action: 'done', note: value.note.trim() } : { action: 'done' }
     case 'answer': {
       if (!Array.isArray(value.answers)) return { error: 'answer needs "answers"' }
       const answers: QuestionAnswer[] = []
@@ -925,6 +1257,8 @@ export function parseCardResponse(value: unknown): CardResponse | { error: strin
 export function checkCardResponse(card: Card, response: CardResponse): string | undefined {
   if (response.action === 'cancel') return undefined
   if (card.kind === 'credential') return 'credential cards are answered with POST /v1/cards/:id/credential, or "cancel"'
+  if (card.kind === 'browser') return response.action === 'done' ? undefined : 'browser cards take "done" or "cancel"'
+  if (response.action === 'done') return '"done" answers browser cards only'
   if (response.action === 'provided') return '"provided" is set by the server'
   if (card.kind === 'approval') {
     return response.action === 'allow' || response.action === 'reject' ? undefined : 'approval cards take "allow", "reject" or "cancel"'
@@ -960,7 +1294,7 @@ export const SECRET_ID = /^[a-z0-9][a-z0-9-]{0,47}$/
 export type SecretPolicy = 'auto' | 'ask'
 export const SECRET_POLICIES: readonly SecretPolicy[] = ['auto', 'ask']
 
-/** What a device sees of a stored credential: never the password or the TOTP seed. */
+/** What a device sees of a stored credential: never the password or the TOTP seed, nor any part of them. */
 export interface SecretInfo {
   /** The handle the agent uses; chosen by the server from the name or site. */
   id: string
@@ -970,8 +1304,6 @@ export interface SecretInfo {
   username: string
   hasPassword: boolean
   hasTotp: boolean
-  /** "••••" plus the last two characters for passwords of 8 or more. */
-  hint: string
   policy: SecretPolicy
   createdAt: number
   updatedAt: number
@@ -1024,4 +1356,59 @@ export type BrowserViewMessage =
   | { event: 'frame'; mime: string; data: string; url: string }
   /** No browser running right now. */
   | { event: 'idle' }
+  /** Who drives the browser (feature "browser-input"): sent on subscribe and whenever it changes. */
+  | { event: 'control'; by: 'user' | 'agent' }
+
+/**
+ * The user's input on the live view (feature "browser-input"). x and y are fractions (0..1) of
+ * the frame shown. Single characters are typed with `text`; `key` is for named keys and for
+ * shortcuts with ControlOrMeta (copy, select all…).
+ */
+export type BrowserInput =
+  | { type: 'mouse'; action: 'move' | 'down' | 'up' | 'wheel'; x: number; y: number; button?: 'left' | 'right' | 'middle'; clickCount?: number; dx?: number; dy?: number }
+  | { type: 'key'; action: 'press' | 'down' | 'up'; key: string; modifiers?: Array<'Shift' | 'Alt' | 'ControlOrMeta'> }
+  | { type: 'text'; text: string }
+  | { type: 'nav'; action: 'open' | 'back' | 'forward' | 'reload'; url?: string }
+
+/**
+ * WS /v1/browser, device to server (feature "browser-input"). Any input takes the browser over:
+ * the agent's page actions wait until the user hands it back (`control` with `take: false`, which
+ * also answers an open browser card), stops touching it for 3 minutes, or closes the view.
+ */
+export type BrowserClientMessage = { type: 'input'; input: BrowserInput } | { type: 'control'; take: boolean }
+
+/** Which browser the agent uses (feature "browser-link"): its own, or the user's Chrome through Circle's extension. */
+export type BrowserProvider = 'own' | 'chrome'
+
+/** GET / PUT /v1/browser/provider. `chrome.connected`: the extension is linked right now. */
+export interface BrowserProviderInfo {
+  provider: BrowserProvider
+  chrome: { connected: boolean; product?: string; extension?: string }
+}
+
+/**
+ * WS /v1/browser/link (feature "browser-link"): the user's Chrome, from the Circle app that its
+ * extension's native host reached. Text frames, one JSON object each. The device sends
+ * `hello` first (what the extension said); the server answers `ready`, then both sides carry
+ * `cdp` frames (Chrome DevTools Protocol messages between browserd and the extension). The server
+ * sends `release` when the agent lets go of the tabs. Closing the socket unlinks the Chrome.
+ */
+export type BrowserLinkFrame =
+  | { type: 'hello'; version?: string; product?: string; userAgent?: string }
+  | { type: 'ready' }
+  | { type: 'cdp'; message: Record<string, unknown> }
+  | { type: 'release' }
+  | { type: 'error'; code: string; message: string }
+
+/** POST /v1/agent/browser-handoffs (agent credential): asks the user to do something in the browser; answers when they are done. */
+export interface BrowserHandoffRequest {
+  reason: string
+  url?: string
+  toolCallId?: string
+}
+
+export type BrowserHandoffOutcome =
+  | { status: 'done'; note?: string } // the user says they did it
+  | { status: 'cancelled' } // the user skipped it
+  | { status: 'aborted' } // the agent stopped waiting, or the runtime restarted
 

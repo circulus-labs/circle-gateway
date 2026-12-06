@@ -21,7 +21,11 @@ import type {
   PaperDocumentInput,
   PaperDocumentKind,
   PaperInput,
+  FeedItem,
+  FeedItemInput,
+  FeedPatch,
   Reminder,
+  ReminderRepeat,
 } from '@circle/protocol'
 
 export const hashSecret = (secret: string) => createHash('sha256').update(secret).digest('hex')
@@ -148,9 +152,32 @@ CREATE TABLE IF NOT EXISTS reminders (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   created_by TEXT NOT NULL,
-  fired_at INTEGER
+  fired_at INTEGER,
+  task TEXT,
+  repeat TEXT
 );
-CREATE INDEX IF NOT EXISTS reminders_pending ON reminders (due_at) WHERE completed_at IS NULL AND fired_at IS NULL;
+CREATE INDEX IF NOT EXISTS reminders_open_due ON reminders (due_at) WHERE completed_at IS NULL;
+CREATE TABLE IF NOT EXISTS feed_items (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  url TEXT,
+  url_key TEXT,
+  source TEXT,
+  topic TEXT,
+  reason TEXT,
+  published_at INTEGER,
+  created_at INTEGER NOT NULL,
+  liked INTEGER NOT NULL DEFAULT 0,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  image BLOB,
+  image_type TEXT,
+  image_width INTEGER,
+  image_height INTEGER
+);
+CREATE INDEX IF NOT EXISTS feed_items_created ON feed_items (created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS feed_items_url ON feed_items (url_key) WHERE url_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS papers (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
@@ -198,6 +225,12 @@ export class Store {
       const update = this.db.prepare('UPDATE papers SET sha256 = ? WHERE id = ?')
       for (const row of rows) update.run(sha256(row.pdf), row.id)
     }
+    // Reminders from before scheduled tasks: add the columns. The old "not fired yet" index only
+    // covered fired_at IS NULL; a repeating reminder waits again after firing, so it is replaced.
+    const reminders = this.db.prepare('PRAGMA table_info(reminders)').all() as Array<{ name: string }>
+    if (!reminders.some(c => c.name === 'task')) this.db.exec('ALTER TABLE reminders ADD COLUMN task TEXT')
+    if (!reminders.some(c => c.name === 'repeat')) this.db.exec('ALTER TABLE reminders ADD COLUMN repeat TEXT')
+    this.db.exec('DROP INDEX IF EXISTS reminders_pending')
   }
 
   close(): void {
@@ -486,12 +519,13 @@ export class Store {
   putReminder(r: Reminder): void {
     this.db
       .prepare(
-        `INSERT INTO reminders (id, title, notes, due_date, due_at, completed_at, created_at, updated_at, created_by, fired_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO reminders (id, title, notes, due_date, due_at, completed_at, created_at, updated_at, created_by, fired_at, task, repeat)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET title = excluded.title, notes = excluded.notes, due_date = excluded.due_date,
-           due_at = excluded.due_at, completed_at = excluded.completed_at, updated_at = excluded.updated_at, fired_at = excluded.fired_at`,
+           due_at = excluded.due_at, completed_at = excluded.completed_at, updated_at = excluded.updated_at, fired_at = excluded.fired_at,
+           task = excluded.task, repeat = excluded.repeat`,
       )
-      .run(r.id, r.title, r.notes ?? null, r.dueDate ?? null, r.dueAt ?? null, r.completedAt ?? null, r.createdAt, r.updatedAt, r.createdBy, r.firedAt ?? null)
+      .run(r.id, r.title, r.notes ?? null, r.dueDate ?? null, r.dueAt ?? null, r.completedAt ?? null, r.createdAt, r.updatedAt, r.createdBy, r.firedAt ?? null, r.task ?? null, r.repeat ?? null)
   }
 
   getReminder(id: string): Reminder | undefined {
@@ -506,22 +540,91 @@ export class Store {
     return [...open, ...done].map(toReminder)
   }
 
-  /** Open timed reminders the agent has not been told about, soonest first. */
+  /** Open timed reminders that have not fired since their due time came, soonest first. */
   unfiredReminders(dueBy: number): Reminder[] {
     const rows = this.db
-      .prepare('SELECT * FROM reminders WHERE completed_at IS NULL AND fired_at IS NULL AND due_at IS NOT NULL AND due_at <= ? ORDER BY due_at')
+      .prepare(`SELECT * FROM reminders WHERE ${WAITING} AND due_at <= ? ORDER BY due_at`)
       .all(dueBy) as unknown as ReminderRow[]
     return rows.map(toReminder)
   }
 
-  /** When the next unfired timed reminder is due, if any. */
+  /** When the next waiting timed reminder is due, if any. */
   nextReminderDue(): number | undefined {
-    const row = this.db.prepare('SELECT MIN(due_at) AS at FROM reminders WHERE completed_at IS NULL AND fired_at IS NULL AND due_at IS NOT NULL').get() as { at: number | null }
+    const row = this.db.prepare(`SELECT MIN(due_at) AS at FROM reminders WHERE ${WAITING}`).get() as { at: number | null }
     return row.at ?? undefined
   }
 
   deleteReminder(id: string): boolean {
     return this.db.prepare('DELETE FROM reminders WHERE id = ?').run(id).changes === 1
+  }
+
+  // ------------------------------------------------------------------ feeds
+
+  /**
+   * Adds an item, unless one with the same link is already here (shown or hidden): then answers
+   * that one and `created: false`.
+   */
+  addFeedItem(input: FeedItemInput, now = Date.now()): { item: FeedItem; created: boolean } {
+    const urlKey = input.url ? feedUrlKey(input.url) : null
+    if (urlKey) {
+      const existing = this.db.prepare(`SELECT ${FEED_COLUMNS} FROM feed_items WHERE url_key = ?`).get(urlKey) as FeedRow | undefined
+      if (existing) return { item: toFeedItem(existing), created: false }
+    }
+    const id = `feed_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+    this.db
+      .prepare(
+        `INSERT INTO feed_items (id, kind, title, summary, url, url_key, source, topic, reason, published_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.kind ?? 'news', input.title, input.summary, input.url ?? null, urlKey, input.source ?? null, input.topic ?? null, input.reason ?? null, input.publishedAt ?? null, now)
+    return { item: this.getFeedItem(id)!, created: true }
+  }
+
+  getFeedItem(id: string): FeedItem | undefined {
+    const row = this.db.prepare(`SELECT ${FEED_COLUMNS} FROM feed_items WHERE id = ?`).get(id) as FeedRow | undefined
+    return row && toFeedItem(row)
+  }
+
+  /** Shown items, newest first, created before `before` (exclusive) when given; one extra tells whether there are more. */
+  listFeedItems(limit: number, before?: number): { items: FeedItem[]; more: boolean } {
+    const rows = (
+      before === undefined
+        ? this.db.prepare(`SELECT ${FEED_COLUMNS} FROM feed_items WHERE hidden = 0 ORDER BY created_at DESC, id DESC LIMIT ?`).all(limit + 1)
+        : this.db.prepare(`SELECT ${FEED_COLUMNS} FROM feed_items WHERE hidden = 0 AND created_at < ? ORDER BY created_at DESC, id DESC LIMIT ?`).all(before, limit + 1)
+    ) as unknown as FeedRow[]
+    return { items: rows.slice(0, limit).map(toFeedItem), more: rows.length > limit }
+  }
+
+  /** The newest items for the agent, hidden ones included (it learns from what was hidden). */
+  recentFeedItems(limit: number): Array<FeedItem & { hidden: boolean }> {
+    const rows = this.db.prepare(`SELECT ${FEED_COLUMNS}, hidden FROM feed_items ORDER BY created_at DESC, id DESC LIMIT ?`).all(limit) as unknown as Array<FeedRow & { hidden: number }>
+    return rows.map(row => ({ ...toFeedItem(row), hidden: row.hidden === 1 }))
+  }
+
+  patchFeedItem(id: string, patch: FeedPatch): FeedItem | undefined {
+    if (patch.liked !== undefined) this.db.prepare('UPDATE feed_items SET liked = ? WHERE id = ?').run(patch.liked ? 1 : 0, id)
+    if (patch.hidden !== undefined) this.db.prepare('UPDATE feed_items SET hidden = ? WHERE id = ?').run(patch.hidden ? 1 : 0, id)
+    return this.getFeedItem(id)
+  }
+
+  putFeedImage(id: string, data: Uint8Array, mimeType: string, size?: { width: number; height: number }): boolean {
+    return (
+      this.db
+        .prepare('UPDATE feed_items SET image = ?, image_type = ?, image_width = ?, image_height = ? WHERE id = ?')
+        .run(data, mimeType, size?.width ?? null, size?.height ?? null, id).changes === 1
+    )
+  }
+
+  feedImage(id: string): { data: Uint8Array; mimeType: string } | undefined {
+    const row = this.db.prepare('SELECT image, image_type FROM feed_items WHERE id = ?').get(id) as { image: Uint8Array | null; image_type: string | null } | undefined
+    return row?.image && row.image_type ? { data: row.image, mimeType: row.image_type } : undefined
+  }
+
+  /** Keeps the newest `keep` items (liked ones always stay). */
+  pruneFeed(keep: number): number {
+    return this.db
+      .prepare('DELETE FROM feed_items WHERE liked = 0 AND id NOT IN (SELECT id FROM feed_items ORDER BY created_at DESC, id DESC LIMIT ?)')
+      .run(keep).changes as number
   }
 
   // ------------------------------------------------------------------ papers
@@ -632,6 +735,8 @@ interface ReminderRow {
   updated_at: number
   created_by: 'user' | 'agent'
   fired_at: number | null
+  task: string | null
+  repeat: ReminderRepeat | null
 }
 const toReminder = (row: ReminderRow): Reminder => ({
   id: row.id,
@@ -645,7 +750,60 @@ const toReminder = (row: ReminderRow): Reminder => ({
   updatedAt: row.updated_at,
   createdBy: row.created_by,
   ...(row.fired_at !== null ? { firedAt: row.fired_at } : {}),
+  ...(row.task !== null ? { task: row.task } : {}),
+  ...(row.repeat !== null ? { repeat: row.repeat } : {}),
 })
+
+/** Open, timed, and not fired since its due time came (a repeating reminder fires again at its next time). */
+const WAITING = 'completed_at IS NULL AND due_at IS NOT NULL AND (fired_at IS NULL OR fired_at < due_at)'
+
+interface FeedRow {
+  id: string
+  kind: FeedItem['kind']
+  title: string
+  summary: string
+  url: string | null
+  source: string | null
+  topic: string | null
+  reason: string | null
+  published_at: number | null
+  created_at: number
+  liked: number
+  image_type: string | null
+  image_width: number | null
+  image_height: number | null
+}
+const FEED_COLUMNS = 'id, kind, title, summary, url, source, topic, reason, published_at, created_at, liked, image_type, image_width, image_height'
+const toFeedItem = (row: FeedRow): FeedItem => ({
+  id: row.id,
+  kind: row.kind,
+  title: row.title,
+  summary: row.summary,
+  ...(row.url !== null ? { url: row.url } : {}),
+  ...(row.source !== null ? { source: row.source } : {}),
+  ...(row.topic !== null ? { topic: row.topic } : {}),
+  ...(row.reason !== null ? { reason: row.reason } : {}),
+  ...(row.image_type !== null
+    ? { image: { mimeType: row.image_type, ...(row.image_width !== null && row.image_height !== null ? { width: row.image_width, height: row.image_height } : {}) } }
+    : {}),
+  ...(row.published_at !== null ? { publishedAt: row.published_at } : {}),
+  createdAt: row.created_at,
+  liked: row.liked === 1,
+})
+
+/** The same article under small link differences (scheme, www, trailing slash, tracking parameters) is one item. */
+export function feedUrlKey(url: string): string {
+  try {
+    const u = new URL(url)
+    for (const name of [...u.searchParams.keys()]) if (/^(utm_|fbclid$|gclid$|ref$|spm$)/i.test(name)) u.searchParams.delete(name)
+    const host = u.hostname.replace(/^www\./, '').toLowerCase()
+    const path = u.pathname.replace(/\/+$/, '')
+    const query = u.searchParams.toString()
+    return `${host}${path}${query ? `?${query}` : ''}`
+  } catch {
+    return url.trim().toLowerCase()
+  }
+}
 
 interface PaperRow {
   id: string

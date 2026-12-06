@@ -153,6 +153,10 @@ async function chat(): Promise<void> {
       console.log(`\n┌─ login needed for ${card.origin}${card.name ? ` (${card.name})` : ''}${card.reason ? ` — ${card.reason}` : ''}\n└─ enter it in the Circle app (logins are not typed here); /cancel to dismiss`)
       return
     }
+    if (card.kind === 'browser') {
+      console.log(`\n┌─ do this in the agent's browser: ${card.reason}${card.url ? ` (${card.url})` : ''}\n└─ take it over in the Circle app; /cancel to skip, or type "done" when done`)
+      return
+    }
     if (card.kind === 'approval') {
       console.log(`\n┌─ approval: ${card.toolName}${card.reason ? ` — ${card.reason}` : ''}${card.args ? `\n│  ${card.args}` : ''}\n└─ allow once? y / n`)
     } else {
@@ -173,6 +177,7 @@ async function chat(): Promise<void> {
       return console.log('  (answer this one in the Circle app, or /cancel)')
     }
     if (line === '/cancel') send({ type: 'card_response', cardId: card.id, response: { action: 'cancel' } })
+    else if (card.kind === 'browser') send({ type: 'card_response', cardId: card.id, response: { action: 'done' } })
     else if (card.kind === 'credential') return
     else if (card.kind === 'approval') send({ type: 'card_response', cardId: card.id, response: { action: /^y/i.test(line) ? 'allow' : 'reject' } })
     else {
@@ -228,6 +233,9 @@ async function chat(): Promise<void> {
       }
       case 'reminder_due':
         console.log(dim(`  ⏰ ${event.reminder.title}`))
+        break
+      case 'mail_alert':
+        console.log(dim(`  ✉ ${event.alerts.map(a => a.subject).join(' · ')}`))
         break
       case 'notice':
         console.log(dim(`  [${event.level}] ${event.text}`))

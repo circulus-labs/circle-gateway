@@ -6,11 +6,14 @@
 //                             GET /v1/plugins · PUT /v1/plugins/:id (on / off) · PUT /v1/plugins/:id/tools/:tool
 //                             PUT/DELETE /v1/plugins/:id/keys/:name (relayed to the agent's credential store)
 //                             POST /v1/attachments · GET /v1/attachments/:id
-//                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id
+//                             GET/POST /v1/reminders · PATCH/DELETE /v1/reminders/:id · POST /v1/reminders/:id/run
+//                             GET /v1/feeds · PATCH /v1/feeds/:id · GET /v1/feeds/:id/image · POST /v1/feeds/refresh
 //                             GET/PATCH /v1/settings · PUT/DELETE /v1/settings/credentials/:name · GET /v1/models
 //                             GET /v1/papers · GET /v1/papers/:id/pdf · GET /v1/papers/documents/:kind/:name
 //                             GET/POST /v1/secrets · PUT/DELETE /v1/secrets/:id · POST /v1/cards/:id/credential
+//                             POST /v1/e2e/pairing (home mode: a pairing code for a device that comes through the relay)
 //                             WS /v1/browser (home mode, with browserd)
+//                             GET/PUT /v1/browser/provider · WS /v1/browser/link (the user's Chrome, through Circle's extension)
 //                             GET /v1/oauth/callback (the browser, back from the provider)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
@@ -20,6 +23,9 @@
 //                             PUT/DELETE /v1/agent/papers/:id · PUT /v1/agent/papers/:id/pdf
 //                             PUT/DELETE /v1/agent/papers/documents/:kind/:name
 //                             POST /v1/agent/credential-requests (answers once the user has)
+//                             POST /v1/agent/browser-handoffs (answers once the user is done)
+//                             GET/POST /v1/agent/feeds · PUT /v1/agent/feeds/:id/image · GET/PUT /v1/agent/feeds/state
+//                             GET /v1/agent/history (the conversation's words, for the user profile)
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -28,6 +34,7 @@ import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
   ATTACHMENT_SIZE_LIMIT,
+  FEED_IMAGE_LIMIT,
   IMAGE_MIME_TYPES,
   PAPER_DOCUMENT_KINDS,
   PAPER_DOCUMENT_LIMIT,
@@ -44,11 +51,19 @@ import {
   parseReminderInput,
   parseSettingsPatch,
   type CredentialRequest,
+  type AgentHistoryResponse,
+  type BrowserClientMessage,
+  type BrowserLinkFrame,
+  type BrowserProviderInfo,
+  type FeedsResponse,
   type SettingsResponse,
   type PaperDocumentKind,
   type PapersResponse,
   type HistoryResponse,
   type ConnectResponse,
+  type ConnectorFinished,
+  type ConnectorFinishRequest,
+  type MailWatchRequest,
   type ToolPolicyRequest,
   type PluginEnabledRequest,
   type PluginsResponse,
@@ -70,8 +85,10 @@ import { AgentCloseCodes } from './agent-link.js'
 import { BrowserdAdmin, BrowserdError } from './browser.js'
 import { CONNECTOR_ERROR_STATUS, ConnectorError, Connectors } from './connectors.js'
 import { Conversation, type ClientPeer } from './conversation.js'
+import { FeedError, Feeds, parseFeedStatePatch } from './feeds.js'
+import { parseModelRef } from './model-ref.js'
 import { PluginError, Plugins } from './plugins.js'
-import { ReminderNotFound, Reminders } from './reminders.js'
+import { ReminderInvalid, ReminderNotFound, Reminders } from './reminders.js'
 import { ModelSettingsStore, SettingsError } from './settings.js'
 import { hashSecret, Store } from './store.js'
 
@@ -96,11 +113,23 @@ export interface GatewayOptions {
    */
   publicUrl?: string
   keepaliveMs?: number
+  /** Start a feed that never had anything with Circle's welcome notes (feeds.ts); default true. */
+  feedWelcome?: boolean
   /**
    * browserd's admin socket (home mode in the agent container): turns on the "secrets" and
    * "browser" features, i.e. /v1/secrets and the live view at WS /v1/browser.
    */
   browserAdminSocket?: string
+  /**
+   * Home mode: the end-to-end endpoint. A device on the loopback entry (the Mac app next to its
+   * own agent) asks it for pairing codes, and a device revoked here is dropped there too.
+   */
+  e2e?: {
+    createPairing(): { code: string; fingerprint: string; expiresAt: number }
+    forgetDevice(deviceId: string): void
+    /** The relay devices pair through, for the loopback client to show. */
+    relay?(): { url: string; connected: boolean } | undefined
+  }
   log?: (line: string) => void
 }
 
@@ -113,6 +142,7 @@ export class Gateway {
   readonly connectors: Connectors
   readonly plugins: Plugins
   readonly reminders: Reminders
+  readonly feeds: Feeds
   readonly settings: ModelSettingsStore
   private readonly store: Store
   private readonly log: (line: string) => void
@@ -121,6 +151,7 @@ export class Gateway {
   private agentServer: Server | undefined
   private readonly clientWss: WebSocketServer
   private readonly agentWss: WebSocketServer
+  private readonly linkWss: WebSocketServer
   private pairFailures: number[] = []
   private readonly browserd: BrowserdAdmin | undefined
 
@@ -143,14 +174,22 @@ export class Gateway {
       store: options.store,
       log: this.log,
       onChange: (reminder, deleted) => this.conversation.broadcast(deleted ? { type: 'reminder_deleted', id: reminder.id } : { type: 'reminder', reminder }),
-      onDue: reminder => this.conversation.remind(reminder),
+      onDue: (reminder, manual) => this.conversation.remind(reminder, Date.now(), manual),
     })
+    this.feeds = new Feeds(options.store, () => this.conversation.broadcast({ type: 'feeds_changed' }))
+    if (options.feedWelcome !== false) this.feeds.welcome()
     this.clientWss = new WebSocketServer({
       noServer: true,
       maxPayload: 4 * 1024 * 1024,
       handleProtocols: protocols => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
     })
     this.agentWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 })
+    // The Chrome link carries CDP: a screenshot or a large page's accessibility tree in one frame.
+    this.linkWss = new WebSocketServer({
+      noServer: true,
+      maxPayload: 32 * 1024 * 1024,
+      handleProtocols: protocols => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
+    })
     this.browserd = options.browserAdminSocket ? new BrowserdAdmin(options.browserAdminSocket) : undefined
   }
 
@@ -184,6 +223,7 @@ export class Gateway {
   async stop(): Promise<void> {
     this.reminders.stop()
     for (const ws of this.clientWss.clients) ws.close(1012, 'gateway restarting')
+    for (const ws of this.linkWss.clients) ws.close(1012, 'gateway restarting')
     this.conversation.agent.close(1012, 'gateway restarting')
     for (const ws of this.agentWss.clients) ws.terminate()
     await Promise.all([this.clientServer, this.agentServer].map(server => new Promise<void>(resolve => (server ? server.close(() => resolve()) : resolve()))))
@@ -212,14 +252,94 @@ export class Gateway {
     if (route === 'GET /healthz') return json(res, 200, { ok: true, agent: this.conversation.status() })
     if (!route.includes(' /v1/agent/')) return json(res, 404, { error: 'not found' })
     if (!this.isAgent(req)) return json(res, 401, { error: 'unauthorized' })
-    if (route === 'GET /v1/agent/connectors') return json(res, 200, { connectors: this.connectors.connected() })
+    if (route === 'GET /v1/agent/connectors') {
+      // The model too: the mail watch picks what matters with the user's chosen model.
+      const settings = this.settings.get()
+      const ref = parseModelRef(settings.model)
+      const model = { provider: ref.provider, model: ref.model, ...(settings.reasoning ? { reasoning: settings.reasoning } : {}) }
+      return json(res, 200, { connectors: this.connectors.connected(), model })
+    }
+    const check = /^POST \/v1\/agent\/connectors\/([\w-]+)\/check$/.exec(route)
+    if (check) {
+      let body: unknown
+      try {
+        body = await readJson(req, 128 * 1024)
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, () => {
+        const alerts = this.connectors.reportCheck(check[1]!, body)
+        if (alerts.length) this.conversation.mailAlert(check[1]!, alerts)
+        return { ok: true, delivered: alerts.length }
+      })
+    }
     if (route === 'GET /v1/agent/plugins') return json(res, 200, { plugins: this.plugins.forAgent() })
     const token = /^POST \/v1\/agent\/connectors\/([\w-]+)\/token$/.exec(route)
     if (token) return this.connectorCall(res, () => this.connectors.accessToken(token[1]!))
     if (route.startsWith(`${req.method} /v1/agent/reminders`)) return this.onReminders(req, res, route.replace(' /v1/agent/', ' /v1/'), 'agent')
     if (route.startsWith(`${req.method} /v1/agent/papers/`)) return this.onAgentPapers(req, res, route)
     if (route.startsWith(`${req.method} /v1/agent/credential-requests`)) return this.onCredentialRequest(req, res, route)
+    if (route.startsWith(`${req.method} /v1/agent/browser-handoffs`)) return this.onBrowserHandoff(req, res, route)
+    if (route.startsWith(`${req.method} /v1/agent/feeds`)) return this.onAgentFeeds(req, res, route)
+    if (route === 'GET /v1/agent/history') return this.onAgentHistory(req, res)
     json(res, 404, { error: 'not found' })
+  }
+
+  /** The agent's side of the 动态 feed: post items and their images, read recent ones, report its work. */
+  private async onAgentFeeds(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    try {
+      if (route === 'GET /v1/agent/feeds/state') {
+        const settings = this.settings.get()
+        const ref = parseModelRef(settings.model)
+        return json(res, 200, this.feeds.agentState({ provider: ref.provider, model: ref.model, ...(settings.reasoning ? { reasoning: settings.reasoning } : {}) }))
+      }
+      if (route === 'PUT /v1/agent/feeds/state') {
+        const patch = parseFeedStatePatch(await readJson(req, MAX_BODY))
+        if ('error' in patch) return json(res, 400, { error: 'invalid', message: patch.error })
+        return json(res, 200, this.feeds.report(patch))
+      }
+      if (route === 'GET /v1/agent/feeds') {
+        const url = new URL(req.url ?? '/', 'http://gateway')
+        const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 100) || 100, 1), 500)
+        return json(res, 200, { items: this.store.recentFeedItems(limit) })
+      }
+      if (route === 'POST /v1/agent/feeds') return json(res, 200, this.feeds.post(await readJson(req, 512 * 1024)))
+      const image = /^PUT \/v1\/agent\/feeds\/(feed_[\w-]+)\/image$/.exec(route)
+      if (image) {
+        const data = await readBytes(req, FEED_IMAGE_LIMIT)
+        const type = imageType(data)
+        if (!type) return json(res, 400, { error: 'invalid', message: 'not a PNG, JPEG, GIF or WebP image' })
+        return json(res, 200, this.feeds.putImage(image[1]!, data, type, imageSize(data, type)))
+      }
+      return json(res, 404, { error: 'not found' })
+    } catch (error) {
+      if (error instanceof FeedError) return json(res, error.status, { error: error.code, message: error.message })
+      if ((error as Error).message === 'body too large') return json(res, 413, { error: 'too_large', message: 'the body is too large' })
+      throw error
+    }
+  }
+
+  /** The words of the conversation (user and assistant messages, no tools or files), for the profile the feed is picked by. */
+  private onAgentHistory(req: IncomingMessage, res: ServerResponse): void {
+    const url = new URL(req.url ?? '/', 'http://gateway')
+    const since = Number(url.searchParams.get('since') ?? 0)
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 200), 1), 1000)
+    if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit)) return json(res, 400, { error: 'invalid', message: 'since and limit must be integers' })
+    const messages: AgentHistoryResponse['messages'] = []
+    let cursor = since
+    // Walk forward in pages until enough messages are found (tool events are most of the log).
+    while (messages.length < limit) {
+      const page = this.store.eventsSince(cursor, 1000)
+      if (page.length === 0) break
+      for (const event of page) {
+        if (event.kind === 'user_message' && event.text.trim()) messages.push({ seq: event.seq, time: event.time, role: 'user', text: event.text })
+        if (event.kind === 'assistant_message') messages.push({ seq: event.seq, time: event.time, role: 'assistant', text: event.text })
+        if (messages.length >= limit) break
+      }
+      cursor = page[page.length - 1]!.seq
+    }
+    const body: AgentHistoryResponse = { messages, latestSeq: this.store.latestSeq() }
+    json(res, 200, body)
   }
 
   /**
@@ -252,6 +372,38 @@ export class Gateway {
       gone.signal,
     )
     this.log(`credential requested for ${origin} (${cardId})`)
+    const result = await outcome
+    if (!res.destroyed) json(res, 200, { cardId, ...result })
+  }
+
+  /**
+   * A tool in the agent asks the user to do something in its browser (feature "browser-input"):
+   * opens a browser card and answers when the user is done or skips it. Closing the request
+   * withdraws the card.
+   */
+  private async onBrowserHandoff(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    if (!this.browserd) return json(res, 404, { error: 'not_found', message: 'this server has no browser' })
+    if (route !== 'POST /v1/agent/browser-handoffs') return json(res, 404, { error: 'not found' })
+    let body: Record<string, unknown>
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>
+    } catch {
+      return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+    }
+    const text = (value: unknown, max: number) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined)
+    const reason = text(body.reason, 500)
+    if (!reason) return json(res, 400, { error: 'invalid', message: 'say what the user should do: "reason"' })
+    const url = text(body.url, 2000)
+    const toolCallId = text(body.toolCallId, 200)
+    const gone = new AbortController()
+    res.on('close', () => {
+      if (!res.writableFinished) gone.abort()
+    })
+    const { cardId, outcome } = this.conversation.requestBrowserHandoff(
+      { reason, ...(url && /^https?:\/\//.test(url) ? { url } : {}), ...(toolCallId ? { toolCallId } : {}) },
+      gone.signal,
+    )
+    this.log(`browser handoff asked (${cardId})`)
     const result = await outcome
     if (!res.destroyed) json(res, 200, { cardId, ...result })
   }
@@ -363,23 +515,82 @@ export class Gateway {
 
   private onClientUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const path = pathOf(req)
-    if (path !== '/v1/client' && !(path === '/v1/browser' && this.browserd)) return reject(socket, 404, 'Not Found')
+    if (path !== '/v1/client' && !((path === '/v1/browser' || path === '/v1/browser/link') && this.browserd)) return reject(socket, 404, 'Not Found')
     const token = bearer(req) ?? subprotocolToken(req)
     const deviceId = token ? this.store.authenticateDevice(token) : undefined
     if (!deviceId) return reject(socket, 401, 'Unauthorized')
-    if (path === '/v1/browser') return this.clientWss.handleUpgrade(req, socket, head, ws => this.onBrowserView(ws))
+    if (path === '/v1/browser') return this.clientWss.handleUpgrade(req, socket, head, ws => this.onBrowserView(ws, deviceId))
+    if (path === '/v1/browser/link') return this.linkWss.handleUpgrade(req, socket, head, ws => this.onBrowserLink(ws, deviceId))
     this.clientWss.handleUpgrade(req, socket, head, ws => this.onClientConnection(ws, deviceId))
   }
 
-  /** WS /v1/browser: the agent's browser, live, for as long as the device watches. */
-  private onBrowserView(ws: WebSocket): void {
-    const stop = this.browserd!.subscribe(
+  /**
+   * WS /v1/browser: the agent's browser, live, for as long as the device watches; and the user's
+   * input on it (BrowserClientMessage), relayed to browserd on the same connection.
+   */
+  private onBrowserView(ws: WebSocket, deviceId: string): void {
+    const view = this.browserd!.subscribe(
       event => {
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event))
       },
       () => ws.close(1011, 'browserd went away'),
     )
-    ws.on('close', stop)
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return
+      const text = data.toString()
+      if (text.length > 16_384) return
+      let message: Partial<BrowserClientMessage>
+      try {
+        message = JSON.parse(text) as Partial<BrowserClientMessage>
+      } catch {
+        return
+      }
+      // browserd checks each input in full; this only routes.
+      if (message.type === 'input' && typeof message.input === 'object' && message.input !== null) view.send('view.input', message.input as unknown as Record<string, unknown>)
+      else if (message.type === 'control' && typeof message.take === 'boolean') {
+        view.send('view.control', { take: message.take })
+        if (!message.take) this.conversation.finishBrowserHandoffs(deviceId)
+      }
+    })
+    ws.on('close', view.stop)
+    ws.on('error', () => {})
+  }
+
+  /**
+   * WS /v1/browser/link: the user's Chrome, through Circle's extension and the Circle app on that
+   * computer (circle-docs/chrome-extension.md). The first frame is the extension's hello; then
+   * frames are relayed both ways between the device and browserd without being read here.
+   */
+  private onBrowserLink(ws: WebSocket, deviceId: string): void {
+    let link: { send: (line: string) => void; stop: () => void } | undefined
+    const close = (code: number, reason: string) => {
+      if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(code, reason)
+    }
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return close(1003, 'text frames only')
+      const text = data.toString()
+      if (link) return link.send(text)
+      let hello: Partial<BrowserLinkFrame>
+      try {
+        hello = JSON.parse(text) as Partial<BrowserLinkFrame>
+      } catch {
+        return close(1003, 'send JSON')
+      }
+      if (hello.type !== 'hello') return close(1003, 'send hello first')
+      const { type: _type, ...fields } = hello
+      link = this.browserd!.link(
+        Object.fromEntries(Object.entries(fields).filter(([, v]) => typeof v === 'string').map(([k, v]) => [k, (v as string).slice(0, 300)])),
+        () => {
+          this.log(`the user's Chrome is linked (device ${deviceId})`)
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'ready' } satisfies BrowserLinkFrame))
+        },
+        line => {
+          if (ws.readyState === ws.OPEN) ws.send(line)
+        },
+        () => close(1011, 'browserd went away'),
+      )
+    })
+    ws.on('close', () => link?.stop())
     ws.on('error', () => {})
   }
 
@@ -441,8 +652,10 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser'] as const) : [])],
+        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser', 'browser-input', 'browser-link'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
       }
+      const relay = this.options.e2e?.relay?.()
+      if (relay) info.relay = relay
       return json(res, 200, info)
     }
     if (route === 'POST /v1/pair') return this.onPair(req, res)
@@ -460,7 +673,12 @@ export class Gateway {
       if (!this.store.revokeDevice(id)) return json(res, 404, { error: 'no such device' })
       this.log(`device ${id} revoked by ${deviceId}`)
       this.conversation.disconnectDevice(id)
+      this.options.e2e?.forgetDevice(id)
       return json(res, 200, { ok: true })
+    }
+    if (route === 'POST /v1/e2e/pairing') {
+      if (!this.options.e2e) return json(res, 404, { error: 'not found' })
+      return json(res, 200, this.options.e2e.createPairing())
     }
     if (route === 'GET /v1/connectors') {
       const body: ConnectorsResponse = { connectors: this.connectors.list() }
@@ -473,6 +691,50 @@ export class Gateway {
         const started = this.connectors.begin(connect[1]!, `${base}/v1/oauth/callback`)
         this.log(`device ${deviceId} started connecting ${connect[1]}`)
         return started
+      })
+    }
+    const oauthClient = /^(PUT|DELETE) \/v1\/connectors\/([\w-]+)\/oauth-client$/.exec(route)
+    if (oauthClient) {
+      const id = oauthClient[2]!
+      if (oauthClient[1] === 'DELETE') {
+        return this.connectorCall(res, () => {
+          this.log(`device ${deviceId} removed the OAuth client for ${id}`)
+          return this.connectors.removeClient(id)
+        })
+      }
+      let file: unknown
+      try {
+        file = JSON.parse(await readBody(req))
+      } catch {
+        return json(res, 400, { error: 'invalid', message: '这不是 JSON 文件。要导入的是 Google Cloud 下载的 client_secret_….json。' })
+      }
+      return this.connectorCall(res, () => {
+        this.log(`device ${deviceId} imported an OAuth client for ${id}`)
+        return this.connectors.importClient(id, file)
+      })
+    }
+    const watch = /^PUT \/v1\/connectors\/([\w-]+)\/watch$/.exec(route)
+    if (watch) {
+      let body: Partial<MailWatchRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<MailWatchRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, () => this.connectors.setWatch(watch[1]!, body))
+    }
+    const finish = /^POST \/v1\/connectors\/([\w-]+)\/finish$/.exec(route)
+    if (finish) {
+      let body: Partial<ConnectorFinishRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<ConnectorFinishRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, async (): Promise<ConnectorFinished> => {
+        const done = await this.connectors.finishFromUrl(body?.url)
+        this.log(`device ${deviceId} finished connecting ${finish[1]} by pasting the redirect`)
+        return done
       })
     }
     const policy = /^PUT \/v1\/connectors\/([\w-]+)\/tools\/([\w-]+)$/.exec(route)
@@ -514,9 +776,11 @@ export class Gateway {
       )
     }
     if (route.startsWith(`${req.method} /v1/secrets`)) return this.onSecrets(req, res, route, deviceId)
+    if (route === 'GET /v1/browser/provider' || route === 'PUT /v1/browser/provider') return this.onBrowserProvider(req, res, route)
     const credentialAnswer = /^POST \/v1\/cards\/(card_[\w-]+)\/credential$/.exec(route)
     if (credentialAnswer) return this.onCredentialAnswer(req, res, credentialAnswer[1]!, deviceId)
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
+    if (route.startsWith(`${req.method} /v1/feeds`)) return this.onFeeds(req, res, url, route)
     if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
     if (route === 'GET /v1/papers') {
       const body: PapersResponse = { papers: this.store.listPapers(), documents: this.store.listPaperDocuments() }
@@ -543,6 +807,26 @@ export class Gateway {
       return json(res, 200, body)
     }
     json(res, 404, { error: 'not found' })
+  }
+
+  /** Which browser the agent uses (feature "browser-link"); browserd keeps the choice. */
+  private async onBrowserProvider(req: IncomingMessage, res: ServerResponse, route: string): Promise<void> {
+    const browserd = this.browserd
+    if (!browserd) return json(res, 404, { error: 'not_found', message: 'this server has no browser' })
+    try {
+      if (route === 'GET /v1/browser/provider') return json(res, 200, await browserd.call<BrowserProviderInfo>('provider.get'))
+      let body: { provider?: unknown }
+      try {
+        body = (await readJson(req, 4096)) as { provider?: unknown }
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      if (body?.provider !== 'own' && body?.provider !== 'chrome') return json(res, 400, { error: 'invalid', message: 'provider must be "own" or "chrome"' })
+      return json(res, 200, await browserd.call<BrowserProviderInfo>('provider.set', { provider: body.provider }))
+    } catch (error) {
+      if (!(error instanceof BrowserdError)) throw error
+      return json(res, 503, { error: 'unavailable', message: error.message })
+    }
   }
 
   /** Site credentials: handed to browserd, never stored or logged here; only their metadata comes back. */
@@ -690,11 +974,60 @@ export class Gateway {
     return { ...settings, ...(credentials ? { credentials } : {}), agent: this.conversation.agentSettingsInfo(), ...(lastError ? { lastError } : {}) }
   }
 
+  /** The 动态 feed for devices: read, like or hide, the images, and asking the agent for new items. */
+  private async onFeeds(req: IncomingMessage, res: ServerResponse, url: URL, route: string): Promise<void> {
+    try {
+      if (route === 'GET /v1/feeds') {
+        const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 40) || 40, 1), 200)
+        const beforeParam = url.searchParams.get('before')
+        const before = beforeParam === null ? undefined : Number(beforeParam)
+        if (before !== undefined && !Number.isSafeInteger(before)) return json(res, 400, { error: 'invalid', message: 'before must be epoch milliseconds' })
+        const body: FeedsResponse = { ...this.feeds.list(limit, before), state: this.feeds.state() }
+        return json(res, 200, body)
+      }
+      if (route === 'POST /v1/feeds/refresh') return json(res, 200, this.feeds.requestRefresh())
+      const image = /^GET \/v1\/feeds\/(feed_[\w-]+)\/image$/.exec(route)
+      if (image) {
+        const found = this.feeds.image(image[1]!)
+        if (!found) return json(res, 404, { error: 'not_found', message: 'this item has no image' })
+        res.writeHead(200, {
+          'content-type': found.mimeType,
+          'content-length': String(found.data.length),
+          'content-security-policy': 'sandbox',
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'private, max-age=31536000, immutable',
+        })
+        return void res.end(found.data)
+      }
+      const one = /^PATCH \/v1\/feeds\/(feed_[\w-]+)$/.exec(route)
+      if (one) {
+        const body = (await readJson(req, MAX_BODY)) as Record<string, unknown> | undefined
+        if (!body || typeof body !== 'object') return json(res, 400, { error: 'invalid', message: 'send a JSON object' })
+        for (const key of ['liked', 'hidden'] as const) if (body[key] !== undefined && typeof body[key] !== 'boolean') return json(res, 400, { error: 'invalid', message: `${key} must be true or false` })
+        return json(res, 200, this.feeds.patch(one[1]!, { ...(body.liked !== undefined ? { liked: body.liked as boolean } : {}), ...(body.hidden !== undefined ? { hidden: body.hidden as boolean } : {}) }))
+      }
+      return json(res, 404, { error: 'not found' })
+    } catch (error) {
+      if (error instanceof FeedError) return json(res, error.status, { error: error.code, message: error.message })
+      throw error
+    }
+  }
+
   /** The reminders API, shared by devices (`user`) and the agent; `route` is `METHOD /v1/reminders…`. */
   private async onReminders(req: IncomingMessage, res: ServerResponse, route: string, by: Reminder['createdBy']): Promise<void> {
     if (route === 'GET /v1/reminders') {
       const body: RemindersResponse = { reminders: this.reminders.list() }
       return json(res, 200, body)
+    }
+    const run = /^POST \/v1\/reminders\/(rem_[\w-]+)\/run$/.exec(route)
+    if (run) {
+      try {
+        return json(res, 200, this.reminders.run(run[1]!))
+      } catch (error) {
+        if (error instanceof ReminderNotFound) return json(res, 404, { error: 'not_found', message: error.message })
+        if (error instanceof ReminderInvalid) return json(res, 400, { error: 'invalid', message: error.message })
+        throw error
+      }
     }
     const one = /^(PATCH|DELETE) \/v1\/reminders\/(rem_[\w-]+)$/.exec(route)
     if (route !== 'POST /v1/reminders' && !one) return json(res, 404, { error: 'not found' })
@@ -715,6 +1048,7 @@ export class Gateway {
       return json(res, 201, this.reminders.create(input, by))
     } catch (error) {
       if (error instanceof ReminderNotFound) return json(res, 404, { error: 'not_found', message: error.message })
+      if (error instanceof ReminderInvalid) return json(res, 400, { error: 'invalid', message: error.message })
       throw error
     }
   }
@@ -942,6 +1276,37 @@ function imageType(data: Buffer): (typeof IMAGE_MIME_TYPES)[number] | undefined 
   if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
   if (data.length >= 6 && /^GIF8[79]a$/.test(data.subarray(0, 6).toString('latin1'))) return 'image/gif'
   if (data.length >= 12 && data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp'
+  return undefined
+}
+
+/** Width and height from the image header, when it is easy to read; the client keeps tiles from jumping with it. */
+export function imageSize(data: Buffer, type: string): { width: number; height: number } | undefined {
+  try {
+    if (type === 'image/png' && data.length >= 24) return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) }
+    if (type === 'image/gif' && data.length >= 10) return { width: data.readUInt16LE(6), height: data.readUInt16LE(8) }
+    if (type === 'image/webp' && data.length >= 30) {
+      const chunk = data.subarray(12, 16).toString('latin1')
+      if (chunk === 'VP8 ') return { width: data.readUInt16LE(26) & 0x3fff, height: data.readUInt16LE(28) & 0x3fff }
+      if (chunk === 'VP8L') {
+        const bits = data.readUInt32LE(21)
+        return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 }
+      }
+      if (chunk === 'VP8X') return { width: data.readUIntLE(24, 3) + 1, height: data.readUIntLE(27, 3) + 1 }
+    }
+    if (type === 'image/jpeg') {
+      let i = 2
+      while (i + 9 < data.length) {
+        if (data[i] !== 0xff) return undefined
+        const marker = data[i + 1]!
+        const length = data.readUInt16BE(i + 2)
+        // Start-of-frame markers carry the size (not DHT 0xc4, JPG 0xc8, DAC 0xcc).
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return { width: data.readUInt16BE(i + 7), height: data.readUInt16BE(i + 5) }
+        i += 2 + length
+      }
+    }
+  } catch {
+    // a truncated header: no size
+  }
   return undefined
 }
 

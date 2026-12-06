@@ -87,14 +87,15 @@ export class E2EClient {
   }
 
   /** Pairs with the agent named in a pairing code; save `state` (the secret part in the keychain). */
-  static async pair(code: string, options: ConnectOptions & { name?: string; platform?: string } = {}): Promise<{ state: DeviceState; client: E2EClient }> {
+  static async pair(code: string, options: ConnectOptions & { name?: string; platform?: string; accountToken?: string } = {}): Promise<{ state: DeviceState; client: E2EClient }> {
     const parsed = decodePairingCode(code)
     const device = generateIdentity()
     const hello: DeviceHello = { v: 1, pair: parsed.secret }
     if (options.name) hello.name = options.name.slice(0, 100)
     if (options.platform) hello.platform = options.platform.slice(0, 100)
     const url = relayUrl(parsed.gateway, '/v2/pair', parsed.agentId)
-    const { ws, channel, welcome, paired } = await handshake(url, [RELAY_SUBPROTOCOL], device, parsed.agentId, parsed.agentKey, hello, options)
+    const protocols = options.accountToken ? [RELAY_SUBPROTOCOL, `circle.jwt.${options.accountToken}`] : [RELAY_SUBPROTOCOL]
+    const { ws, channel, welcome, paired } = await handshake(url, protocols, device, parsed.agentId, parsed.agentKey, hello, options)
     if (!paired) {
       ws.close(1000)
       throw new E2EError('the relay did not issue a credential', 'protocol')
