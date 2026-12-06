@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Circle gateway: accepts agent containers that dial in, translates dsh's SDK protocol into the Circle client protocol, syncs devices.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "main": "./dist/gateway.js",
   "types": "./dist/gateway.d.ts",
