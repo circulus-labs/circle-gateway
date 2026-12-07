@@ -351,6 +351,14 @@ export class Store {
     return rows.map(toEvent)
   }
 
+  /** Events of one kind recorded at or after `time` (epoch ms), oldest first. */
+  eventsOfKindSince(kind: string, time: number, limit: number): ConversationEvent[] {
+    const rows = this.db
+      .prepare('SELECT seq, time, kind, data FROM (SELECT seq, time, kind, data FROM events WHERE kind = ? AND time >= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq')
+      .all(kind, time, limit) as unknown as EventRow[]
+    return rows.map(toEvent)
+  }
+
   /** The last `count` events, oldest first. */
   recentEvents(count: number): ConversationEvent[] {
     const rows = this.db.prepare('SELECT seq, time, kind, data FROM events ORDER BY seq DESC LIMIT ?').all(count) as unknown as EventRow[]

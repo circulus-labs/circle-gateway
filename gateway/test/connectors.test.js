@@ -459,6 +459,16 @@ test('mail watch: settings, the agent sees them with the model, checks and alert
     assert.match(datedPrompt, /add only the ones they choose/)
     await until(() => push.to('phone').length === 2)
 
+    // The morning brief reads recent alerts back, newest last, each with when it was recorded.
+    const mail = async query => (await fetch(`${gw.agentHttp}/v1/agent/mail${query}`, { headers: auth(AGENT_TOKEN) })).json()
+    assert.equal((await fetch(`${gw.agentHttp}/v1/agent/mail`)).status, 401)
+    const recent = (await mail('')).alerts
+    assert.deepEqual(recent.map(a => a.messageId), ['m1', 'm2'])
+    assert.ok(recent.every(a => typeof a.alertedAt === 'number'))
+    assert.equal(recent[1].items.length, 2)
+    assert.deepEqual((await mail(`?since=${Date.now() + 60_000}`)).alerts, [])
+    assert.deepEqual((await mail('?limit=1')).alerts.map(a => a.messageId), ['m2'], 'the newest when limited')
+
     // Turned off: checks are still recorded, nothing is handed on.
     await put({ enabled: false })
     assert.deepEqual(await (await check({ alerts: [alert] })).json(), { ok: true, delivered: 0 })
