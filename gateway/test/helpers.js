@@ -1,6 +1,8 @@
 // Test helpers: a gateway on random ports with a fresh database, a fake agent that dials in
 // and answers like dsh (behind agent-host), and a small client.
+import { createDecipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
@@ -21,7 +23,7 @@ export async function until(check, timeoutMs = 5000) {
  * `connectors`: optional factory `store => Connectors` (the default has no OAuth client).
  * `configFile`: a config.json to import on start.
  */
-export async function startGateway({ dir, connectors, configFile, browserAdminSocket, e2e, feedWelcome = false } = {}) {
+export async function startGateway({ dir, connectors, configFile, browserAdminSocket, e2e, feedWelcome = false, push = { allowHttp: true } } = {}) {
   const dataDir = dir ?? mkdtempSync(join(tmpdir(), 'circle-gw-'))
   const store = new Store(join(dataDir, 'gateway.db'))
   const lines = []
@@ -36,6 +38,7 @@ export async function startGateway({ dir, connectors, configFile, browserAdminSo
     version: 'test',
     keepaliveMs: 0,
     feedWelcome,
+    push,
     ...(connectors ? { connectors: connectors(store) } : {}),
     ...(configFile ? { configFile } : {}),
     ...(browserAdminSocket ? { browserAdminSocket } : {}),
@@ -58,6 +61,59 @@ export async function startGateway({ dir, connectors, configFile, browserAdminSo
       if (!keep) rmSync(dataDir, { recursive: true, force: true })
     },
   }
+}
+
+/**
+ * A push service on loopback (Web Push, RFC 8030): keeps every message it is sent and answers
+ * `status(path)` (201 by default). `subscribe(name)` makes a browser's side of a subscription:
+ * the JSON a device registers, and `decrypt(body)` to read what the gateway sent it.
+ */
+export async function fakePushService() {
+  const received = []
+  const service = {
+    received,
+    status: () => 201,
+    url: '',
+    subscribe(name) {
+      const ua = createECDH('prime256v1')
+      ua.generateKeys()
+      const auth = randomBytes(16)
+      return {
+        subscription: { endpoint: `${service.url}/push/${name}`, expirationTime: null, keys: { p256dh: ua.getPublicKey().toString('base64url'), auth: auth.toString('base64url') } },
+        decrypt: body => JSON.parse(decryptPush(body, ua, auth).toString()),
+      }
+    },
+    /** The messages sent to `name`'s endpoint so far. */
+    to: name => received.filter(m => m.path === `/push/${name}`),
+    close: () => new Promise(resolve => server.close(() => resolve())),
+  }
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      received.push({ path: req.url, headers: req.headers, body: Buffer.concat(chunks) })
+      res.writeHead(service.status(req.url)).end()
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  service.url = `http://127.0.0.1:${server.address().port}`
+  return service
+}
+
+/** RFC 8291, the browser's side: one aes128gcm record for the subscription's key and secret. */
+export function decryptPush(body, ua, auth) {
+  const salt = body.subarray(0, 16)
+  const idLength = body[20]
+  const asPublic = body.subarray(21, 21 + idLength)
+  const ikm = Buffer.from(hkdfSync('sha256', ua.computeSecret(asPublic), auth, Buffer.concat([Buffer.from('WebPush: info\0'), ua.getPublicKey(), asPublic]), 32))
+  const cek = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16))
+  const nonce = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12))
+  const record = body.subarray(21 + idLength)
+  const decipher = createDecipheriv('aes-128-gcm', cek, nonce)
+  decipher.setAuthTag(record.subarray(record.length - 16))
+  const plain = Buffer.concat([decipher.update(record.subarray(0, record.length - 16)), decipher.final()])
+  if (plain.at(-1) !== 2) throw new Error('not a last record')
+  return plain.subarray(0, -1)
 }
 
 /** Pairs a device with a fresh setup code; returns its token. */

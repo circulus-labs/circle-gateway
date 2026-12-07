@@ -27,6 +27,7 @@ import type {
   Reminder,
   ReminderRepeat,
 } from '@circle/protocol'
+import type { StoredSubscription } from './push.js'
 
 export const hashSecret = (secret: string) => createHash('sha256').update(secret).digest('hex')
 const sha256 = (data: Uint8Array) => createHash('sha256').update(data).digest('hex')
@@ -157,6 +158,13 @@ CREATE TABLE IF NOT EXISTS reminders (
   repeat TEXT
 );
 CREATE INDEX IF NOT EXISTS reminders_open_due ON reminders (due_at) WHERE completed_at IS NULL;
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  device_id TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS feed_items (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -312,7 +320,10 @@ export class Store {
   }
 
   revokeDevice(id: string, now = Date.now()): boolean {
-    return this.db.prepare('UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, id).changes === 1
+    const revoked = this.db.prepare('UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, id).changes === 1
+    // A revoked device gets no more notifications.
+    if (revoked) this.deletePushSubscription(id)
+    return revoked
   }
 
   deviceCount(): number {
@@ -693,6 +704,35 @@ export class Store {
     return this.db.prepare('DELETE FROM paper_documents WHERE kind = ? AND name = ?').run(kind, name).changes === 1
   }
 
+  // ------------------------------------------------------------------ push subscriptions (push.ts)
+
+  /** One per device; an endpoint another device had moves to this one (the same browser paired again). */
+  putPushSubscription(s: StoredSubscription): void {
+    this.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND device_id != ?').run(s.endpoint, s.deviceId)
+    this.db
+      .prepare(
+        'INSERT INTO push_subscriptions (device_id, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth, created_at = excluded.created_at',
+      )
+      .run(s.deviceId, s.endpoint, s.p256dh, s.auth, s.createdAt)
+  }
+
+  getPushSubscription(deviceId: string): StoredSubscription | undefined {
+    const row = this.db.prepare('SELECT * FROM push_subscriptions WHERE device_id = ?').get(deviceId) as PushRow | undefined
+    return row ? toSubscription(row) : undefined
+  }
+
+  /** The subscriptions of devices that are not revoked. */
+  listPushSubscriptions(): StoredSubscription[] {
+    const rows = this.db
+      .prepare('SELECT p.* FROM push_subscriptions p JOIN devices d ON d.id = p.device_id WHERE d.revoked_at IS NULL ORDER BY p.created_at')
+      .all() as unknown as PushRow[]
+    return rows.map(toSubscription)
+  }
+
+  deletePushSubscription(deviceId: string): boolean {
+    return this.db.prepare('DELETE FROM push_subscriptions WHERE device_id = ?').run(deviceId).changes === 1
+  }
+
   /** True when a user message with this client id was already recorded (duplicate send). */
   hasUserMessage(clientId: string): number | undefined {
     const row = this.db
@@ -706,6 +746,15 @@ export class Store {
 function normalizeCode(code: string): string {
   return code.toUpperCase().replace(/[^A-Z0-9]/g, '')
 }
+
+interface PushRow {
+  device_id: string
+  endpoint: string
+  p256dh: string
+  auth: string
+  created_at: number
+}
+const toSubscription = (row: PushRow): StoredSubscription => ({ deviceId: row.device_id, endpoint: row.endpoint, p256dh: row.p256dh, auth: row.auth, createdAt: row.created_at })
 
 interface EventRow {
   seq: number

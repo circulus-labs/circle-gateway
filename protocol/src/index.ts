@@ -385,8 +385,47 @@ export interface InfoResponse {
  * - tasks: reminders can carry a `task` the agent runs in the background when they come due, and
  *   repeat (`repeat`); POST /v1/reminders/:id/run runs one now
  * - feeds: the 动态 feed the agent curates for the user (GET /v1/feeds …), the 动态 panel
+ * - push: Web Push (GET /v1/push, PUT/DELETE /v1/push/subscription, POST /v1/push/test): due
+ *   reminders and mail alerts reach a browser as system notifications with no Circle page open
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds' | 'push'
+
+// ---- Web Push (feature "push")
+
+/**
+ * GET /v1/push (auth): the server's VAPID public key (an uncompressed P-256 point, base64url) for
+ * `pushManager.subscribe({ applicationServerKey })`, and this device's subscription, if any.
+ */
+export interface PushInfo {
+  publicKey: string
+  subscription?: { endpoint: string; createdAt: number }
+}
+
+/**
+ * PUT /v1/push/subscription (auth): this device's push subscription, as the browser's
+ * `PushSubscription.toJSON()` gives it (other fields are ignored). One per device: it replaces
+ * the device's earlier one. Answers PushInfo. DELETE /v1/push/subscription removes it.
+ * POST /v1/push/test sends this device a test notification (404 without a subscription, 502
+ * when the push service refuses).
+ */
+export interface PushSubscriptionInput {
+  endpoint: string
+  keys: { p256dh: string; auth: string }
+}
+
+/**
+ * What a push message carries (JSON, encrypted per RFC 8291), for the service worker to show.
+ * Short on purpose: a title and one line, never a mail's body.
+ */
+export interface PushPayload {
+  kind: 'reminder' | 'mail' | 'test'
+  title: string
+  body: string
+  /** Notifications with the same tag replace each other (`reminder:<id>`, `mail:<messageId>`). */
+  tag: string
+  /** Epoch ms when the gateway sent it. */
+  sentAt: number
+}
 
 /** POST /v1/pair (no auth). */
 export interface PairRequest {
