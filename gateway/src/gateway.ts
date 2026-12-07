@@ -1040,7 +1040,16 @@ export class Gateway {
         const body = (await readJson(req, MAX_BODY)) as Record<string, unknown> | undefined
         if (!body || typeof body !== 'object') return json(res, 400, { error: 'invalid', message: 'send a JSON object' })
         for (const key of ['liked', 'hidden'] as const) if (body[key] !== undefined && typeof body[key] !== 'boolean') return json(res, 400, { error: 'invalid', message: `${key} must be true or false` })
-        return json(res, 200, this.feeds.patch(one[1]!, { ...(body.liked !== undefined ? { liked: body.liked as boolean } : {}), ...(body.hidden !== undefined ? { hidden: body.hidden as boolean } : {}) }))
+        if (body.opened !== undefined && body.opened !== true) return json(res, 400, { error: 'invalid', message: 'opened can only be true' })
+        return json(
+          res,
+          200,
+          this.feeds.patch(one[1]!, {
+            ...(body.liked !== undefined ? { liked: body.liked as boolean } : {}),
+            ...(body.hidden !== undefined ? { hidden: body.hidden as boolean } : {}),
+            ...(body.opened === true ? { opened: true } : {}),
+          }),
+        )
       }
       return json(res, 404, { error: 'not found' })
     } catch (error) {

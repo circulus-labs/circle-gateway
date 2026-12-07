@@ -1103,6 +1103,8 @@ export interface FeedItem {
   image?: { mimeType: string; width?: number; height?: number }
   publishedAt?: number
   createdAt: number
+  /** When the user first opened it (detail or link); items shown for a while and never opened count as skipped. */
+  openedAt?: number
   liked: boolean
 }
 
@@ -1132,6 +1134,8 @@ export interface FeedPatch {
   liked?: boolean
   /** Hide it from the feed for good (the agent also learns from it). */
   hidden?: boolean
+  /** The user opened the item (its detail or link). Only the first time is kept; there is no un-opening. */
+  opened?: true
 }
 
 /** One item the agent posts (POST /v1/agent/feeds { items }). */

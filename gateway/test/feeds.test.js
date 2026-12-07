@@ -90,9 +90,14 @@ test('the agent posts to the feed; devices read, like, hide and ask for more', a
     assert.equal((await user('PATCH', `/v1/feeds/${note.id}`, { hidden: true })).status, 200)
     assert.equal((await user('PATCH', `/v1/feeds/${note.id}`, { liked: 'yes' })).status, 400)
     assert.equal((await user('PATCH', '/v1/feeds/feed_nope', { liked: true })).status, 404)
+    // Opening: the first time is kept, for the agent to learn what the user reads.
+    const opened = (await user('PATCH', `/v1/feeds/${news.id}`, { opened: true })).body.openedAt
+    assert.ok(opened > 0)
+    assert.equal((await user('PATCH', `/v1/feeds/${news.id}`, { opened: true })).body.openedAt, opened)
+    assert.equal((await user('PATCH', `/v1/feeds/${news.id}`, { opened: false })).status, 400)
     assert.deepEqual((await user('GET', '/v1/feeds')).body.items.map(i => i.id), [news.id])
     const recent = await agent('GET', '/v1/agent/feeds?limit=10')
-    assert.deepEqual(recent.body.items.map(i => [i.id, i.liked, i.hidden]), [[news.id, true, false], [note.id, false, true]])
+    assert.deepEqual(recent.body.items.map(i => [i.id, i.liked, i.hidden, Boolean(i.openedAt)]), [[news.id, true, false, true], [note.id, false, true, false]])
 
     // A refresh request waits for the agent; a refresh that started after it answers it.
     const asked = await user('POST', '/v1/feeds/refresh')
