@@ -121,7 +121,8 @@ export class Feeds {
   patch(id: string, patch: FeedPatch): FeedItem {
     const item = this.store.patchFeedItem(id, patch)
     if (!item) throw new FeedError(404, 'not_found', `no feed item ${id}`)
-    this.changed()
+    // Opening is a signal for the agent, not something other devices need to redraw for.
+    if (patch.liked !== undefined || patch.hidden !== undefined) this.changed()
     return item
   }
 

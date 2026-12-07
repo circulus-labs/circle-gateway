@@ -179,6 +179,7 @@ CREATE TABLE IF NOT EXISTS feed_items (
   created_at INTEGER NOT NULL,
   liked INTEGER NOT NULL DEFAULT 0,
   hidden INTEGER NOT NULL DEFAULT 0,
+  opened_at INTEGER,
   image BLOB,
   image_type TEXT,
   image_width INTEGER,
@@ -238,6 +239,8 @@ export class Store {
     const reminders = this.db.prepare('PRAGMA table_info(reminders)').all() as Array<{ name: string }>
     if (!reminders.some(c => c.name === 'task')) this.db.exec('ALTER TABLE reminders ADD COLUMN task TEXT')
     if (!reminders.some(c => c.name === 'repeat')) this.db.exec('ALTER TABLE reminders ADD COLUMN repeat TEXT')
+    const feeds = this.db.prepare('PRAGMA table_info(feed_items)').all() as Array<{ name: string }>
+    if (!feeds.some(c => c.name === 'opened_at')) this.db.exec('ALTER TABLE feed_items ADD COLUMN opened_at INTEGER')
     this.db.exec('DROP INDEX IF EXISTS reminders_pending')
   }
 
@@ -615,6 +618,7 @@ export class Store {
   patchFeedItem(id: string, patch: FeedPatch): FeedItem | undefined {
     if (patch.liked !== undefined) this.db.prepare('UPDATE feed_items SET liked = ? WHERE id = ?').run(patch.liked ? 1 : 0, id)
     if (patch.hidden !== undefined) this.db.prepare('UPDATE feed_items SET hidden = ? WHERE id = ?').run(patch.hidden ? 1 : 0, id)
+    if (patch.opened) this.db.prepare('UPDATE feed_items SET opened_at = COALESCE(opened_at, ?) WHERE id = ?').run(Date.now(), id)
     return this.getFeedItem(id)
   }
 
@@ -818,11 +822,12 @@ interface FeedRow {
   published_at: number | null
   created_at: number
   liked: number
+  opened_at: number | null
   image_type: string | null
   image_width: number | null
   image_height: number | null
 }
-const FEED_COLUMNS = 'id, kind, title, summary, url, source, topic, reason, published_at, created_at, liked, image_type, image_width, image_height'
+const FEED_COLUMNS = 'id, kind, title, summary, url, source, topic, reason, published_at, created_at, liked, opened_at, image_type, image_width, image_height'
 const toFeedItem = (row: FeedRow): FeedItem => ({
   id: row.id,
   kind: row.kind,
@@ -837,6 +842,7 @@ const toFeedItem = (row: FeedRow): FeedItem => ({
     : {}),
   ...(row.published_at !== null ? { publishedAt: row.published_at } : {}),
   createdAt: row.created_at,
+  ...(row.opened_at !== null ? { openedAt: row.opened_at } : {}),
   liked: row.liked === 1,
 })
 
