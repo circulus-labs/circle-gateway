@@ -165,6 +165,48 @@ test('connecting Gmail: consent, callback, agent tokens, refresh, expiry, discon
   }
 })
 
+test('a device behind the relay catches the redirect on its loopback and hands it over', async () => {
+  const google = fakeGoogle()
+  const gw = await startGateway({ connectors: store => new Connectors({ store, key: KEY, google: CLIENT, fetch: google.http }) })
+  try {
+    const { token } = await pair(gw)
+    const headers = { ...auth(token), 'content-type': 'application/json' }
+    const connect = body => fetch(`${gw.http}/v1/connectors/gmail/connect`, { method: 'POST', headers, body: JSON.stringify(body) })
+    // The device passes the address it caught on, the same way a pasted one comes in.
+    const finish = url => fetch(`${gw.http}/v1/connectors/gmail/finish`, { method: 'POST', headers, body: JSON.stringify({ url }) })
+
+    // Only the device's own loopback is accepted as a redirect.
+    for (const redirectUri of ['https://evil.example/cb', 'http://127.0.0.1/cb', 'http://evil.example:8080/cb', 'http://127.0.0.1:5000/cb?x=1', 'http://u:p@127.0.0.1:5000/cb', 'file:///tmp/x', 42]) {
+      assert.equal((await connect({ redirectUri })).status, 400, String(redirectUri))
+    }
+    assert.equal((await fetch(`${gw.http}/v1/connectors/gmail/connect`, { method: 'POST', headers, body: '{' })).status, 400)
+
+    const redirectUri = 'http://127.0.0.1:53682/oauth/callback'
+    const started = await (await connect({ redirectUri })).json()
+    const q = new URL(started.url).searchParams
+    assert.equal(q.get('redirect_uri'), redirectUri)
+
+    // Finishing needs a device credential and a state the server issued.
+    assert.equal((await fetch(`${gw.http}/v1/connectors/gmail/finish`, { method: 'POST', body: JSON.stringify({ url: `${redirectUri}?state=x` }) })).status, 401)
+    assert.equal((await finish(`${redirectUri}?state=forged&code=good-code`)).status, 400)
+
+    const done = await finish(`${redirectUri}?state=${q.get('state')}&code=good-code&scope=${encodeURIComponent(MODIFY)}`)
+    assert.equal(done.status, 200)
+    assert.deepEqual(await done.json(), { name: 'Gmail', account: 'me@example.com' })
+    assert.equal(google.state.exchanges.at(-1).redirect_uri, redirectUri, 'the code is exchanged with the redirect it was issued for')
+    assert.equal(gw.store.getConnector('gmail').status, 'connected')
+    assert.equal((await finish(`${redirectUri}?state=${q.get('state')}&code=good-code`)).status, 400, 'a state works once')
+
+    // Declining on the consent screen comes back the same way.
+    const again = new URL((await (await connect({ redirectUri: 'http://[::1]:53682/cb' })).json()).url).searchParams
+    const denied = await finish(`http://[::1]:53682/cb?state=${again.get('state')}&error=access_denied`)
+    assert.equal(denied.status, 400)
+    assert.match((await denied.json()).message, /没有同意/)
+  } finally {
+    await gw.stop()
+  }
+})
+
 test('declining consent leaves Gmail disconnected', async () => {
   const google = fakeGoogle()
   const gw = await startGateway({ connectors: store => new Connectors({ store, key: KEY, google: CLIENT, fetch: google.http }) })

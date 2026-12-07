@@ -561,7 +561,15 @@ export interface ConnectorsResponse {
  * POST /v1/connectors/:id/connect (auth). Open `url` in the user's browser; the provider sends the
  * browser back to the server's `/v1/oauth/callback`, which finishes the grant. Poll
  * GET /v1/connectors to see the result. The link stops working at `expiresAt`.
+ *
+ * A device that reaches the server only through the relay (end-to-end) sends a ConnectRequest
+ * with its own loopback `redirectUri`, catches the provider's redirect itself, and hands the
+ * address over like a pasted one, to POST /v1/connectors/:id/finish.
  */
+export interface ConnectRequest {
+  /** `http://127.0.0.1:<port>/…` (or `localhost`, `[::1]`) on the device; nothing else is accepted. */
+  redirectUri?: string
+}
 export interface ConnectResponse {
   url: string
   expiresAt: number
@@ -577,7 +585,8 @@ export type OAuthClientFile = Record<string, unknown>
 
 /**
  * POST /v1/connectors/:id/finish (auth): when the browser could not reach the server's callback
- * (it runs on another machine, e.g. a phone), the user pastes the address the browser ended up on.
+ * (it runs on another machine, e.g. a phone), the user pastes the address the browser ended up on;
+ * a device that caught the redirect on its own loopback sends that address itself.
  * Answers ConnectorFinished.
  */
 export interface ConnectorFinishRequest {

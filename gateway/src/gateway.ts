@@ -61,6 +61,7 @@ import {
   type PaperDocumentKind,
   type PapersResponse,
   type HistoryResponse,
+  type ConnectRequest,
   type ConnectResponse,
   type ConnectorFinished,
   type ConnectorFinishRequest,
@@ -703,10 +704,27 @@ export class Gateway {
     }
     const connect = /^POST \/v1\/connectors\/([\w-]+)\/connect$/.exec(route)
     if (connect) {
-      const base = (this.options.publicUrl ?? `http://${req.headers.host ?? 'localhost'}`).replace(/\/+$/, '')
+      // Older clients send no body; a device behind the relay sends its own loopback redirect.
+      let body: ConnectRequest = {}
+      try {
+        const text = await readBody(req)
+        if (text.trim()) body = JSON.parse(text) as ConnectRequest
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      let redirectUri: string
+      if (body.redirectUri !== undefined) {
+        if (!isLoopbackRedirect(body.redirectUri)) {
+          return json(res, 400, { error: 'invalid', message: 'redirectUri must be http://127.0.0.1:<port>/… on the device' })
+        }
+        redirectUri = body.redirectUri
+      } else {
+        const base = (this.options.publicUrl ?? `http://${req.headers.host ?? 'localhost'}`).replace(/\/+$/, '')
+        redirectUri = `${base}/v1/oauth/callback`
+      }
       return this.connectorCall(res, (): ConnectResponse => {
-        const started = this.connectors.begin(connect[1]!, `${base}/v1/oauth/callback`)
-        this.log(`device ${deviceId} started connecting ${connect[1]}`)
+        const started = this.connectors.begin(connect[1]!, redirectUri)
+        this.log(`device ${deviceId} started connecting ${connect[1]}${body.redirectUri !== undefined ? ' (device callback)' : ''}`)
         return started
       })
     }
@@ -1243,6 +1261,29 @@ body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--
 main{background:var(--card);border-radius:20px;padding:36px 40px;max-width:420px;margin:16px;box-shadow:0 10px 40px rgba(0,0,0,.08)}
 h1{font-size:20px;margin:0 0 8px}p{margin:4px 0}.muted{color:var(--muted);font-size:14px}
 </style></head><body><main><h1>${esc(title)}</h1><p>${esc(line)}</p><p class="muted">${esc(hint)}</p></main></body></html>`)
+}
+
+/**
+ * A device's own loopback redirect for OAuth (RFC 8252 §7.3): plain http on 127.0.0.1, [::1] or
+ * localhost with an explicit port, nothing that could send the code anywhere else.
+ */
+export function isLoopbackRedirect(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 512) return false
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return false
+  }
+  return (
+    url.protocol === 'http:' &&
+    ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) &&
+    url.port !== '' &&
+    !url.username &&
+    !url.password &&
+    !url.search &&
+    !url.hash
+  )
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
