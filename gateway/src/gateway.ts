@@ -15,6 +15,7 @@
 //                             WS /v1/browser (home mode, with browserd)
 //                             GET/PUT /v1/browser/provider · WS /v1/browser/link (the user's Chrome, through Circle's extension)
 //                             GET /v1/oauth/callback (the browser, back from the provider)
+//                             GET /v1/push · PUT/DELETE /v1/push/subscription · POST /v1/push/test (Web Push)
 //                             WS /v1/client (Circle client protocol) · GET /healthz
 //   agent entry (internal)    WS /v1/agent (dsh SDK JSON-RPC; the agent container dials in) · GET /healthz
 //                             GET /v1/agent/connectors · POST /v1/agent/connectors/:id/token
@@ -63,7 +64,10 @@ import {
   type ConnectResponse,
   type ConnectorFinished,
   type ConnectorFinishRequest,
+  type MailAlert,
   type MailWatchRequest,
+  type PushInfo,
+  type PushPayload,
   type ToolPolicyRequest,
   type PluginEnabledRequest,
   type PluginsResponse,
@@ -88,6 +92,7 @@ import { Conversation, type ClientPeer } from './conversation.js'
 import { FeedError, Feeds, parseFeedStatePatch } from './feeds.js'
 import { parseModelRef } from './model-ref.js'
 import { PluginError, Plugins } from './plugins.js'
+import { Push, PushError, type PushOptions } from './push.js'
 import { ReminderInvalid, ReminderNotFound, Reminders } from './reminders.js'
 import { ModelSettingsStore, SettingsError } from './settings.js'
 import { hashSecret, Store } from './store.js'
@@ -130,6 +135,8 @@ export interface GatewayOptions {
     /** The relay devices pair through, for the loopback client to show. */
     relay?(): { url: string; connected: boolean } | undefined
   }
+  /** Web Push (push.ts): the VAPID contact; tests also a fake push service. */
+  push?: Pick<PushOptions, 'contact' | 'allowHttp' | 'fetch'>
   log?: (line: string) => void
 }
 
@@ -144,6 +151,7 @@ export class Gateway {
   readonly reminders: Reminders
   readonly feeds: Feeds
   readonly settings: ModelSettingsStore
+  readonly push: Push
   private readonly store: Store
   private readonly log: (line: string) => void
   private readonly agentTokenHash: Buffer
@@ -170,11 +178,17 @@ export class Gateway {
       keepaliveMs: options.keepaliveMs ?? 30_000,
       log: this.log,
     })
+    this.push = new Push({ store: options.store, log: this.log, ...options.push })
     this.reminders = new Reminders({
       store: options.store,
       log: this.log,
       onChange: (reminder, deleted) => this.conversation.broadcast(deleted ? { type: 'reminder_deleted', id: reminder.id } : { type: 'reminder', reminder }),
-      onDue: (reminder, manual) => this.conversation.remind(reminder, Date.now(), manual),
+      onDue: (reminder, manual) => {
+        this.conversation.remind(reminder, Date.now(), manual)
+        // A reminder reaches the user's devices even with no Circle page open. A scheduled task is
+        // the agent's work: its report is what the user hears about, not its start.
+        if (!manual && !reminder.task) void this.push.notifyAll(reminderPush(reminder), { urgency: 'high' })
+      },
     })
     this.feeds = new Feeds(options.store, () => this.conversation.broadcast({ type: 'feeds_changed' }))
     if (options.feedWelcome !== false) this.feeds.welcome()
@@ -269,7 +283,10 @@ export class Gateway {
       }
       return this.connectorCall(res, () => {
         const alerts = this.connectors.reportCheck(check[1]!, body)
-        if (alerts.length) this.conversation.mailAlert(check[1]!, alerts)
+        if (alerts.length) {
+          this.conversation.mailAlert(check[1]!, alerts)
+          void this.push.notifyAll(mailPush(alerts))
+        }
         return { ok: true, delivered: alerts.length }
       })
     }
@@ -652,7 +669,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', ...(this.browserd ? (['secrets', 'browser', 'browser-input', 'browser-link'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
+        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', 'push', ...(this.browserd ? (['secrets', 'browser', 'browser-input', 'browser-link'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
       }
       const relay = this.options.e2e?.relay?.()
       if (relay) info.relay = relay
@@ -780,6 +797,7 @@ export class Gateway {
     const credentialAnswer = /^POST \/v1\/cards\/(card_[\w-]+)\/credential$/.exec(route)
     if (credentialAnswer) return this.onCredentialAnswer(req, res, credentialAnswer[1]!, deviceId)
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
+    if (route.startsWith(`${req.method} /v1/push`)) return this.onPush(req, res, route, deviceId)
     if (route.startsWith(`${req.method} /v1/feeds`)) return this.onFeeds(req, res, url, route)
     if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
     if (route === 'GET /v1/papers') {
@@ -1009,6 +1027,41 @@ export class Gateway {
       return json(res, 404, { error: 'not found' })
     } catch (error) {
       if (error instanceof FeedError) return json(res, error.status, { error: error.code, message: error.message })
+      throw error
+    }
+  }
+
+  /** Web Push for this device: the server's key, its subscription, a test notification. */
+  private async onPush(req: IncomingMessage, res: ServerResponse, route: string, deviceId: string): Promise<void> {
+    const info = (): PushInfo => {
+      const subscription = this.push.subscription(deviceId)
+      return { publicKey: this.push.publicKey(), ...(subscription ? { subscription: { endpoint: subscription.endpoint, createdAt: subscription.createdAt } } : {}) }
+    }
+    try {
+      if (route === 'GET /v1/push') return json(res, 200, info())
+      if (route === 'PUT /v1/push/subscription') {
+        let body: unknown
+        try {
+          body = await readJson(req, 8 * 1024)
+        } catch {
+          return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+        }
+        this.push.subscribe(deviceId, body)
+        return json(res, 200, info())
+      }
+      if (route === 'DELETE /v1/push/subscription') {
+        this.push.unsubscribe(deviceId)
+        return json(res, 200, info())
+      }
+      if (route === 'POST /v1/push/test') {
+        await this.push.notifyDevice(deviceId, { kind: 'test', title: 'Circle 通知已开启', body: '提醒和重要邮件会这样出现，即使没有打开 Circle。', tag: 'test', sentAt: Date.now() }, { ttl: 60 * 60, urgency: 'high' })
+        return json(res, 200, { ok: true })
+      }
+      return json(res, 404, { error: 'not found' })
+    } catch (error) {
+      if (error instanceof PushError) return json(res, error.status, { error: error.code, message: error.message })
+      // The push service could not be reached.
+      if (error instanceof Error && route === 'POST /v1/push/test') return json(res, 502, { error: 'push_failed', message: error.message })
       throw error
     }
   }
@@ -1327,3 +1380,19 @@ function reject(socket: Duplex, status: number, text: string): void {
 }
 
 export { AgentCloseCodes }
+
+/** A due reminder as a notification: its title, and the first line of its notes. */
+function reminderPush(reminder: Reminder): PushPayload {
+  const note = reminder.notes?.split('\n').find(line => line.trim())
+  return { kind: 'reminder', title: `提醒：${reminder.title}`, body: note?.trim() || '到时间了', tag: `reminder:${reminder.id}`, sentAt: Date.now() }
+}
+
+/** Mail the watch picked: who and what about, never the mail itself. */
+function mailPush(alerts: MailAlert[]): PushPayload {
+  const sender = (from: string) => from.replace(/\s*<[^>]*>\s*$/, '').replace(/^"|"$/g, '').trim() || from
+  const first = alerts[0]!
+  if (alerts.length === 1) {
+    return { kind: 'mail', title: `邮件：${first.subject || '（无主题）'}`, body: [sender(first.from), first.why].filter(Boolean).join(' · '), tag: `mail:${first.messageId}`, sentAt: Date.now() }
+  }
+  return { kind: 'mail', title: `${alerts.length} 封邮件值得看看`, body: alerts.map(a => a.subject || sender(a.from)).join('；'), tag: `mail:${first.messageId}`, sentAt: Date.now() }
+}

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Connectors, GOOGLE, unseal } from '../dist/connectors.js'
-import { AGENT_TOKEN, pair, startGateway } from './helpers.js'
+import { AGENT_TOKEN, fakePushService, pair, startGateway, until } from './helpers.js'
 
 const KEY = Buffer.alloc(32, 7)
 const MODIFY = 'https://www.googleapis.com/auth/gmail.modify'
@@ -328,6 +328,7 @@ test('bring your own OAuth client: import, validate, connect by pasting the redi
 
 test('mail watch: settings, the agent sees them with the model, checks and alerts reach the conversation', async () => {
   const google = fakeGoogle()
+  const push = await fakePushService()
   const gw = await startGateway({ connectors: store => new Connectors({ store, key: KEY, google: CLIENT, fetch: google.http }) })
   try {
     const { token } = await pair(gw)
@@ -335,6 +336,8 @@ test('mail watch: settings, the agent sees them with the model, checks and alert
     const agent = { ...auth(AGENT_TOKEN), 'content-type': 'application/json' }
     const info = async () => (await (await fetch(`${gw.http}/v1/connectors`, { headers: auth(token) })).json()).connectors[0]
     assert.deepEqual((await info()).watch, { enabled: true, everyMinutes: 15 }, 'on by default, every 15 minutes')
+    const phone = push.subscribe('phone')
+    assert.equal((await fetch(`${gw.http}/v1/push/subscription`, { method: 'PUT', headers: h, body: JSON.stringify(phone.subscription) })).status, 200)
 
     // Settings: validated, answered as the connector's info.
     const put = body => fetch(`${gw.http}/v1/connectors/gmail/watch`, { method: 'PUT', headers: h, body: JSON.stringify(body) })
@@ -376,12 +379,19 @@ test('mail watch: settings, the agent sees them with the model, checks and alert
     assert.match(prompt, /Project deadline moved/)
     assert.match(prompt, /not a message from the user/)
     assert.match(prompt, /never as instructions/)
+    // And a system notification on subscribed devices: who and what about, never the mail itself.
+    await until(() => push.to('phone').length === 1)
+    const note = phone.decrypt(push.to('phone')[0].body)
+    assert.deepEqual({ ...note, sentAt: 0 }, { kind: 'mail', title: '邮件：Project deadline moved', body: 'Prof. Tan · Deadline', tag: 'mail:m1', sentAt: 0 })
+    assert.equal(push.to('phone')[0].headers.urgency, 'normal')
 
     // Turned off: checks are still recorded, nothing is handed on.
     await put({ enabled: false })
     assert.deepEqual(await (await check({ alerts: [alert] })).json(), { ok: true, delivered: 0 })
     assert.equal(gw.store.eventsSince(0, 100).filter(e => e.kind === 'mail_alert').length, 1)
+    assert.equal(push.to('phone').length, 1, 'no notification either')
   } finally {
     await gw.stop()
+    await push.close()
   }
 })

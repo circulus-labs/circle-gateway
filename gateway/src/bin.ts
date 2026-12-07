@@ -20,6 +20,7 @@
 //                                          every user; without it each user imports their own from Settings)
 //   GATEWAY_SECRET_KEY_FILE (<data>/secret.key)  key sealing connector grants; generated when missing
 //   GATEWAY_PUBLIC_URL                     base URL browsers reach the client entry at (OAuth redirects)
+//   GATEWAY_PUSH_CONTACT (https://circulus.top)  Web Push (VAPID) contact: a mailto: or https: URL push services may use
 //
 // Home mode (plan B, circle-docs/e2e-relay.md): with CIRCLE_RELAY_URL set, this gateway runs inside
 // the agent container as the agent's home server, bound to loopback, and devices reach it only
@@ -130,6 +131,7 @@ const gateway = new Gateway({
   version,
   connectors,
   ...(env.GATEWAY_PUBLIC_URL ? { publicUrl: env.GATEWAY_PUBLIC_URL } : {}),
+  ...(env.GATEWAY_PUSH_CONTACT?.trim() ? { push: { contact: env.GATEWAY_PUSH_CONTACT.trim() } } : {}),
   ...(env.CIRCLE_BROWSER_ADMIN_SOCKET ? { browserAdminSocket: env.CIRCLE_BROWSER_ADMIN_SOCKET } : {}),
   ...(env.CIRCLE_RELAY_URL?.trim()
     ? {
