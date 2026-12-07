@@ -454,7 +454,7 @@ test('mail watch: settings, the agent sees them with the model, checks and alert
     const datedPrompt = gw.store.outbox().at(-1).text
     assert.match(datedPrompt, /Bill due: 电费账单 — 2026-12-18 · S\$84\.20 \(mail says: "Payment due date 18 Dec 2026"\) · suggested reminder/)
     assert.match(datedPrompt, /same day as: 交报告/)
-    assert.match(datedPrompt, /Needs: an action from the user/)
+    assert.match(datedPrompt, /Needs: the user's attention/)
     assert.match(datedPrompt, /question card/)
     assert.match(datedPrompt, /add only the ones they choose/)
     await until(() => push.to('phone').length === 2)

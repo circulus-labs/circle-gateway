@@ -533,14 +533,14 @@ export interface MailAlert {
   why?: string
   /** A date or time in the mail the user must act by, as written or as YYYY-MM-DD[THH:MM]. */
   deadline?: string
-  /** What the mail needs from the user: a written reply, or another action (pay, submit, attend…). */
+  /** `action` when the mail needs the user's attention (something to do, attend, renew or know). Circle never answers mail on its own. */
   triage?: MailTriage
   /** Dated things the mail (or its PDFs) asks of the user, each checked against the mail's words. */
   items?: MailItem[]
 }
 export const MAIL_ALERT_LIMIT = 10
 
-export type MailTriage = 'reply' | 'action'
+export type MailTriage = 'action'
 export type MailItemKind = 'deadline' | 'bill' | 'renewal' | 'appointment'
 export const MAIL_ITEM_KINDS: readonly MailItemKind[] = ['deadline', 'bill', 'renewal', 'appointment']
 export const MAIL_ITEMS_LIMIT = 8

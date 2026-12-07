@@ -614,7 +614,7 @@ function parseMailAlert(raw: unknown): MailAlert | undefined {
   const why = clip(a.why, 200)
   const deadline = clip(a.deadline, 60)
   const receivedAt = typeof a.receivedAt === 'number' && Number.isFinite(a.receivedAt) ? a.receivedAt : undefined
-  const triage = a.triage === 'reply' || a.triage === 'action' ? a.triage : undefined
+  const triage = a.triage === 'action' ? a.triage : undefined
   const items = (Array.isArray(a.items) ? a.items : []).map(parseMailItem).filter((i): i is MailItem => i !== undefined).slice(0, MAIL_ITEMS_LIMIT)
   return {
     messageId,
