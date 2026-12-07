@@ -7,12 +7,15 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from 'node:path'
 import {
   MAIL_ALERT_LIMIT,
+  MAIL_ITEM_KINDS,
+  MAIL_ITEMS_LIMIT,
   MAIL_WATCH_DEFAULT_MINUTES,
   MAIL_WATCH_MAX_MINUTES,
   MAIL_WATCH_MIN_MINUTES,
   type ConnectorInfo,
   type ConnectorTool,
   type MailAlert,
+  type MailItem,
   type MailWatch,
   type OAuthClientInfo,
   type ToolPolicy,
@@ -611,7 +614,47 @@ function parseMailAlert(raw: unknown): MailAlert | undefined {
   const why = clip(a.why, 200)
   const deadline = clip(a.deadline, 60)
   const receivedAt = typeof a.receivedAt === 'number' && Number.isFinite(a.receivedAt) ? a.receivedAt : undefined
-  return { messageId, from, subject, summary, ...(threadId ? { threadId } : {}), ...(receivedAt ? { receivedAt } : {}), ...(why ? { why } : {}), ...(deadline ? { deadline } : {}) }
+  const triage = a.triage === 'action' ? a.triage : undefined
+  const items = (Array.isArray(a.items) ? a.items : []).map(parseMailItem).filter((i): i is MailItem => i !== undefined).slice(0, MAIL_ITEMS_LIMIT)
+  return {
+    messageId,
+    from,
+    subject,
+    summary,
+    ...(threadId ? { threadId } : {}),
+    ...(receivedAt ? { receivedAt } : {}),
+    ...(why ? { why } : {}),
+    ...(deadline ? { deadline } : {}),
+    ...(triage ? { triage } : {}),
+    ...(items.length ? { items } : {}),
+  }
+}
+
+/** One dated item of an alert, or undefined when its kind, title or date is missing. */
+function parseMailItem(raw: unknown): MailItem | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const i = raw as Record<string, unknown>
+  const kind = MAIL_ITEM_KINDS.find(k => k === i.kind)
+  const title = clip(i.title, 200)
+  const date = typeof i.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(i.date) ? i.date : undefined
+  if (!kind || !title || !date) return undefined
+  const time = typeof i.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(i.time) ? i.time : undefined
+  const amount = clip(i.amount, 60)
+  const quote = clip(i.quote, 300)
+  const remindAt = typeof i.remindAt === 'number' && Number.isFinite(i.remindAt) ? i.remindAt : undefined
+  const rule = clip(i.rule, 60)
+  const clashes = (Array.isArray(i.clashes) ? i.clashes : []).map(c => clip(c, 200)).filter((c): c is string => c !== undefined).slice(0, 5)
+  return {
+    kind,
+    title,
+    date,
+    ...(time ? { time } : {}),
+    ...(amount ? { amount } : {}),
+    ...(quote ? { quote } : {}),
+    ...(remindAt ? { remindAt } : {}),
+    ...(rule ? { rule } : {}),
+    ...(clashes.length ? { clashes } : {}),
+  }
 }
 
 interface TokenResponse {

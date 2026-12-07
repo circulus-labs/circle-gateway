@@ -533,8 +533,40 @@ export interface MailAlert {
   why?: string
   /** A date or time in the mail the user must act by, as written or as YYYY-MM-DD[THH:MM]. */
   deadline?: string
+  /** `action` when the mail needs the user's attention (something to do, attend, renew or know). Circle never answers mail on its own. */
+  triage?: MailTriage
+  /** Dated things the mail (or its PDFs) asks of the user, each checked against the mail's words. */
+  items?: MailItem[]
 }
 export const MAIL_ALERT_LIMIT = 10
+
+export type MailTriage = 'action'
+export type MailItemKind = 'deadline' | 'bill' | 'renewal' | 'appointment'
+export const MAIL_ITEM_KINDS: readonly MailItemKind[] = ['deadline', 'bill', 'renewal', 'appointment']
+export const MAIL_ITEMS_LIMIT = 8
+
+/**
+ * A dated item found in a mail: a deadline, a bill's due date, a renewal or expiry, an
+ * appointment. The agent suggests adding it to the user's 目标 and adds it only once they agree.
+ */
+export interface MailItem {
+  kind: MailItemKind
+  /** Short, in the user's language. */
+  title: string
+  /** `YYYY-MM-DD`, the user's time zone. */
+  date: string
+  /** `HH:MM`, only when the mail gives a time. */
+  time?: string
+  /** Bills: the amount as written. */
+  amount?: string
+  /** The words in the mail that give the date. */
+  quote?: string
+  /** When Circle suggests reminding the user (epoch ms), and the rule that chose it (`bill-3d`, …). */
+  remindAt?: number
+  rule?: string
+  /** Other things due the same day: the user's open 目标 and other new mail. */
+  clashes?: string[]
+}
 
 /**
  * POST /v1/agent/connectors/:id/check (agent credential): the agent reports one watch check:

@@ -27,6 +27,7 @@
 //                             POST /v1/agent/browser-handoffs (answers once the user is done)
 //                             GET/POST /v1/agent/feeds · PUT /v1/agent/feeds/:id/image · GET/PUT /v1/agent/feeds/state
 //                             GET /v1/agent/history (the conversation's words, for the user profile)
+//                             GET /v1/agent/mail (recent mail alerts, for the morning brief)
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -300,7 +301,20 @@ export class Gateway {
     if (route.startsWith(`${req.method} /v1/agent/browser-handoffs`)) return this.onBrowserHandoff(req, res, route)
     if (route.startsWith(`${req.method} /v1/agent/feeds`)) return this.onAgentFeeds(req, res, route)
     if (route === 'GET /v1/agent/history') return this.onAgentHistory(req, res)
+    if (route === 'GET /v1/agent/mail') return this.onAgentMail(req, res)
     json(res, 404, { error: 'not found' })
+  }
+
+  /** Mail alerts recorded since `since` (epoch ms, default the last day), oldest first, each with when it was recorded. */
+  private onAgentMail(req: IncomingMessage, res: ServerResponse): void {
+    const url = new URL(req.url ?? '/', 'http://gateway')
+    const since = Number(url.searchParams.get('since') ?? Date.now() - 86_400_000)
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 50) || 50, 1), 200)
+    if (!Number.isFinite(since)) return json(res, 400, { error: 'invalid', message: 'since must be epoch milliseconds' })
+    const alerts = this.store
+      .eventsOfKindSince('mail_alert', since, limit)
+      .flatMap(e => (e.kind === 'mail_alert' ? e.alerts.map(a => ({ ...a, alertedAt: e.time })) : []))
+    json(res, 200, { alerts })
   }
 
   /** The agent's side of the 动态 feed: post items and their images, read recent ones, report its work. */

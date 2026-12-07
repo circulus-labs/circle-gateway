@@ -426,12 +426,54 @@ test('mail watch: settings, the agent sees them with the model, checks and alert
     const note = phone.decrypt(push.to('phone')[0].body)
     assert.deepEqual({ ...note, sentAt: 0 }, { kind: 'mail', title: '邮件：Project deadline moved', body: 'Prof. Tan · Deadline', tag: 'mail:m1', sentAt: 0 })
     assert.equal(push.to('phone')[0].headers.urgency, 'normal')
+    assert.doesNotMatch(prompt, /question card/, 'no dated items: nothing to ask about')
+
+    // Dated items: kept when well-formed, shown with the suggested reminder and clashes; the agent asks before adding.
+    const remindAt = Date.now() + 86_400_000
+    const dated = {
+      ...alert,
+      messageId: 'm2',
+      triage: 'action',
+      items: [
+        { kind: 'bill', title: '电费账单', date: '2026-12-18', amount: 'S$84.20', quote: 'Payment due date 18 Dec 2026', remindAt, rule: 'bill-3d', clashes: ['交报告'] },
+        { kind: 'nonsense', title: 'x', date: '2026-12-18' },
+        { kind: 'deadline', title: 'no date' },
+        { kind: 'appointment', title: '面试', date: '2026-12-09', time: '25:00' },
+      ],
+    }
+    assert.deepEqual(await (await check({ alerts: [dated] })).json(), { ok: true, delivered: 1 })
+    const recorded = gw.store.eventsSince(0, 100).filter(e => e.kind === 'mail_alert').at(-1).alerts[0]
+    assert.equal(recorded.triage, 'action')
+    assert.deepEqual(
+      recorded.items.map(i => [i.kind, i.date, i.time, i.amount, i.clashes]),
+      [
+        ['bill', '2026-12-18', undefined, 'S$84.20', ['交报告']],
+        ['appointment', '2026-12-09', undefined, undefined, undefined],
+      ],
+    )
+    const datedPrompt = gw.store.outbox().at(-1).text
+    assert.match(datedPrompt, /Bill due: 电费账单 — 2026-12-18 · S\$84\.20 \(mail says: "Payment due date 18 Dec 2026"\) · suggested reminder/)
+    assert.match(datedPrompt, /same day as: 交报告/)
+    assert.match(datedPrompt, /Needs: the user's attention/)
+    assert.match(datedPrompt, /question card/)
+    assert.match(datedPrompt, /add only the ones they choose/)
+    await until(() => push.to('phone').length === 2)
+
+    // The morning brief reads recent alerts back, newest last, each with when it was recorded.
+    const mail = async query => (await fetch(`${gw.agentHttp}/v1/agent/mail${query}`, { headers: auth(AGENT_TOKEN) })).json()
+    assert.equal((await fetch(`${gw.agentHttp}/v1/agent/mail`)).status, 401)
+    const recent = (await mail('')).alerts
+    assert.deepEqual(recent.map(a => a.messageId), ['m1', 'm2'])
+    assert.ok(recent.every(a => typeof a.alertedAt === 'number'))
+    assert.equal(recent[1].items.length, 2)
+    assert.deepEqual((await mail(`?since=${Date.now() + 60_000}`)).alerts, [])
+    assert.deepEqual((await mail('?limit=1')).alerts.map(a => a.messageId), ['m2'], 'the newest when limited')
 
     // Turned off: checks are still recorded, nothing is handed on.
     await put({ enabled: false })
     assert.deepEqual(await (await check({ alerts: [alert] })).json(), { ok: true, delivered: 0 })
-    assert.equal(gw.store.eventsSince(0, 100).filter(e => e.kind === 'mail_alert').length, 1)
-    assert.equal(push.to('phone').length, 1, 'no notification either')
+    assert.equal(gw.store.eventsSince(0, 100).filter(e => e.kind === 'mail_alert').length, 2)
+    assert.equal(push.to('phone').length, 2, 'no notification either')
   } finally {
     await gw.stop()
     await push.close()
