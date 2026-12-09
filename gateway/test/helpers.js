@@ -174,10 +174,10 @@ export const CATALOG = {
   ],
 }
 
-export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = false, catalog = CATALOG, rejectModels = [] } = {}) {
+export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = false, catalog = CATALOG, rejectModels = [], extensions = false } = {}) {
   const ws = new WebSocket(gw.agentWs, { headers: { authorization: `Bearer ${token}` } })
   const { inbox, next } = inboxOf(ws)
-  const state = { initialized: 0, resumed: 0, queries: [], blocks: [], saved: [], answers: [], runtime: 1, inits: [], settings: null, settingsHash: null, credentials: {}, applies: 0, initializedWith: null }
+  const state = { initialized: 0, resumed: 0, queries: [], blocks: [], saved: [], answers: [], runtime: 1, inits: [], settings: null, settingsHash: null, credentials: {}, applies: 0, initializedWith: null, extensions: [] }
   let nextReq = 1
   const send = frame => ws.send(JSON.stringify({ jsonrpc: '2.0', ...frame }))
   const notify = (method, params) => send({ method, params })
@@ -213,7 +213,19 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         state.blocks.push(frame.params.contentBlocks)
         reply({ kind: 'prompt', messageId: `msg-${state.queries.length}` })
         notify('session.status', { sessionId: 'main', status: 'running' })
-        if (text === 'ask') {
+        if (text === '/compact') {
+          // Like dsh-command-compact: older history becomes one summary, no assistant message.
+          state.compacts = (state.compacts ?? 0) + 1
+          event('compaction/start', { compactionId: `c${state.compacts}` })
+          event('compaction/summary', { compactionId: `c${state.compacts}`, summary: 'earlier talk', shadowedSeqs: [1, 2, 3], shadowedTokenCount: 4200 })
+          event('compaction/end', { compactionId: `c${state.compacts}` })
+          notify('session.status', { sessionId: 'main', status: 'idle' })
+          return
+        } else if (text === 'long') {
+          // A turn long enough that the agent compacts on its own on the way.
+          event('compaction/summary', { compactionId: 'auto', summary: 'x', shadowedSeqs: [1], shadowedTokenCount: 900 })
+          say('done after compacting')
+        } else if (text === 'ask') {
           const answer = await ask('user-question/ask', { requestId: 'r1', sessionId: 'main', questions: [{ id: 'q', question: 'Which time?', options: [{ label: '15:30' }, { label: '16:00' }] }] })
           state.answers.push(answer)
           say(`you picked ${JSON.stringify(answer)}`)
@@ -292,6 +304,30 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         reply({})
         restart()
         return
+      case 'circle/extensions.list':
+        if (!extensions) break
+        return reply({ extensions: state.extensions })
+      case 'circle/extensions.install': {
+        if (!extensions) break
+        const { kind, source, spec } = frame.params
+        if (spec.includes('missing')) return send({ id: frame.id, error: { code: -32003, message: `npm has no package ${spec}` } })
+        const id = spec.replace(/^@/, '').replace(/[/@#].*$/, '').replace(/[^\w.-]/g, '-')
+        const ext = { id, kind, source, spec, packageName: spec, name: spec, enabled: true, installedAt: Date.now() }
+        state.extensions = [...state.extensions.filter(e => e.id !== id), ext]
+        return reply({ extension: ext })
+      }
+      case 'circle/extensions.set': {
+        if (!extensions) break
+        const ext = state.extensions.find(e => e.id === frame.params.id)
+        if (!ext) return send({ id: frame.id, error: { code: -32004, message: 'no such package' } })
+        ext.enabled = frame.params.enabled
+        return reply({ extension: ext })
+      }
+      case 'circle/extensions.remove':
+        if (!extensions) break
+        if (!state.extensions.some(e => e.id === frame.params.id)) return send({ id: frame.id, error: { code: -32004, message: 'no such package' } })
+        state.extensions = state.extensions.filter(e => e.id !== frame.params.id)
+        return reply({ ok: true })
     }
     return send({ id: frame.id, error: { code: -32601, message: `no ${frame.method}` } })
   })

@@ -253,6 +253,19 @@ export type ConversationEvent = EventBase &
         outcome: 'completed' | 'error' | 'aborted' | 'other'
         summary?: string
       }
+    /**
+     * The conversation was compacted: older history was summarised to make room (the agent keeps
+     * the summary and the recent tail). `idle`: the gateway asked for it after the user had been
+     * away for `ModelSettings.idleCompactHours`; `auto`: the agent did it on its own as the context
+     * filled up. Clients draw a torn-receipt divider here unless the user turned it off
+     * (`ModelSettings.compactDivider`).
+     */
+    | { kind: 'compacted'; trigger: 'idle' | 'auto'; items?: number; tokens?: number }
+    /**
+     * A recap the 回顾 plugin wrote while the user was away: a read-only look over their connected
+     * accounts (recent GitHub work, Notion notes, mail…) with what needs attention. Markdown.
+     */
+    | { kind: 'recap'; title: string; text: string; sources?: string[] }
     | {
         kind: 'notice'
         level: 'info' | 'warning'
@@ -388,7 +401,7 @@ export interface InfoResponse {
  * - push: Web Push (GET /v1/push, PUT/DELETE /v1/push/subscription, POST /v1/push/test): due
  *   reminders and mail alerts reach a browser as system notifications with no Circle page open
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds' | 'push'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds' | 'push' | 'extensions'
 
 // ---- Web Push (feature "push")
 
@@ -418,7 +431,7 @@ export interface PushSubscriptionInput {
  * Short on purpose: a title and one line, never a mail's body.
  */
 export interface PushPayload {
-  kind: 'reminder' | 'mail' | 'test'
+  kind: 'reminder' | 'mail' | 'recap' | 'test'
   title: string
   body: string
   /** Notifications with the same tag replace each other (`reminder:<id>`, `mail:<messageId>`). */
@@ -478,11 +491,20 @@ export interface ConnectorInfo {
   id: string
   name: string
   description: string
-  provider: 'google'
+  provider: ConnectorProvider
   /**
-   * False when the server has no OAuth app for this provider, so it cannot be connected. Circle has
-   * no shared Google app: each user creates their own in Google Cloud and imports it
-   * (PUT /v1/connectors/:id/oauth-client).
+   * How the user connects it. `oauth`: through the provider's consent page, with an OAuth app the
+   * user created and imported (Google). `token`: the user creates a personal access token at the
+   * provider (GitHub, Notion, Hugging Face) and pastes it (PUT /v1/connectors/:id/token). Circle
+   * has no apps of its own at any provider: the user makes whatever the provider needs.
+   */
+  auth: 'oauth' | 'token'
+  /** For `token` connectors: where and how to make a token. */
+  tokenHelp?: ConnectorTokenHelp
+  /**
+   * False when it cannot be connected yet: an `oauth` connector without an OAuth app for its
+   * provider (each user creates their own in Google Cloud and imports it with
+   * PUT /v1/connectors/:id/oauth-client). `token` connectors are always available.
    */
   available: boolean
   /** The provider's OAuth app this server uses, when it has one. */
@@ -586,6 +608,27 @@ export interface OAuthClientInfo {
   /** `imported`: the user's own app, sent from a client, removable. `server`: set by the server's operator. */
   source: 'imported' | 'server'
 }
+export type ConnectorProvider = 'google' | 'github' | 'notion' | 'huggingface'
+
+/** How to make a personal token for a `token` connector, shown next to the paste box. */
+export interface ConnectorTokenHelp {
+  /** The provider's page where tokens are made. */
+  url: string
+  /** Short steps, in the user's language. */
+  steps: string[]
+  /** What a token looks like, e.g. `github_pat_…`. */
+  placeholder?: string
+}
+
+/**
+ * PUT /v1/connectors/:id/token (auth), for `token` connectors: the server checks the token with
+ * the provider (to learn the account), then keeps it sealed like a refresh token. Answers the
+ * updated ConnectorInfo. DELETE /v1/connectors/:id forgets it.
+ */
+export interface ConnectorTokenRequest {
+  token: string
+}
+
 export interface ConnectorsResponse {
   connectors: ConnectorInfo[]
 }
@@ -673,6 +716,64 @@ export interface PluginsResponse {
 export interface PluginEnabledRequest {
   enabled: boolean
 }
+/**
+ * A plugin or connector the user installed (Settings → 插件 / 连接器 → +): a dsh plugin package from
+ * npm, a GitHub repository or a folder on the agent's computer. The agent keeps the files and the
+ * list (agent-host); the gateway relays. Installed packages run with the agent's full trust, like
+ * the built-in plugins, so only install code you trust. They load when the agent (re)starts.
+ */
+export interface ExtensionInfo {
+  /** Derived from the package name, e.g. `circle-linear`. */
+  id: string
+  kind: ExtensionKind
+  source: ExtensionSource
+  /** What the user typed: an npm spec, `owner/repo[#ref]`, or an absolute path. */
+  spec: string
+  packageName: string
+  version?: string
+  /** From the package (`circle.name`, else its name). */
+  name: string
+  description?: string
+  enabled: boolean
+  installedAt: number
+  /** Why it did not load last time, when it did not. */
+  error?: string
+}
+export type ExtensionKind = 'plugin' | 'connector'
+export type ExtensionSource = 'npm' | 'github' | 'local'
+export const EXTENSION_SOURCES: readonly ExtensionSource[] = ['npm', 'github', 'local']
+export const EXTENSION_KINDS: readonly ExtensionKind[] = ['plugin', 'connector']
+
+/** GET /v1/extensions (auth), feature `extensions`. `agent.connected` false: the list is unknown. */
+export interface ExtensionsResponse {
+  extensions: ExtensionInfo[]
+  agent: { connected: boolean; supported: boolean }
+}
+/** POST /v1/extensions (auth): install one; answers its ExtensionInfo (201). The agent restarts once idle. */
+export interface ExtensionInstallRequest {
+  kind: ExtensionKind
+  source: ExtensionSource
+  spec: string
+}
+/** PUT /v1/extensions/:id (auth): turn it on or off (applies at the next restart, which follows); DELETE removes it. */
+export interface ExtensionPatch {
+  enabled: boolean
+}
+
+/** Checks an install request; answers it normalized or an error for the user. */
+export function parseExtensionInstall(value: unknown): ExtensionInstallRequest | { error: string } {
+  if (!isObject(value)) return { error: 'send a JSON object' }
+  if (!EXTENSION_KINDS.includes(value.kind as ExtensionKind)) return { error: 'kind 只能是 plugin 或 connector' }
+  if (!EXTENSION_SOURCES.includes(value.source as ExtensionSource)) return { error: 'source 只能是 npm、github 或 local' }
+  const spec = typeof value.spec === 'string' ? value.spec.trim() : ''
+  if (!spec || spec.length > 300 || /[\u0000-\u001f]/.test(spec)) return { error: '请填写要安装的包' }
+  const source = value.source as ExtensionSource
+  if (source === 'npm' && !/^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(@[\w.^~<>=*|-]+)?$/i.test(spec)) return { error: 'npm 包名的格式是 name、@scope/name 或 name@版本' }
+  if (source === 'github' && !/^(https:\/\/github\.com\/)?[\w.-]+\/[\w.-]+?(\.git)?(#[\w./-]+)?$/.test(spec)) return { error: 'GitHub 仓库的格式是 owner/repo，可以加 #分支或标签' }
+  if (source === 'local' && !(spec.startsWith('/') || spec.startsWith('~/'))) return { error: '本地文件夹要写绝对路径（agent 所在电脑上的），如 /Users/me/my-plugin' }
+  return { kind: value.kind as ExtensionKind, source, spec }
+}
+
 /** One plugin as the agent sees it (`GET /v1/agent/plugins`): its switch and each tool's policy. */
 export interface AgentPlugin {
   id: string
@@ -748,7 +849,23 @@ export interface ModelSettings {
    * with a smaller window compacts before it fills up anyway.
    */
   compactAt?: CompactAtTokens
+  /**
+   * Compact the conversation once the user has been away this many hours (one of
+   * IDLE_COMPACT_HOURS), so the next message starts from a short context. Absent: 4. 0: never.
+   */
+  idleCompactHours?: IdleCompactHours
+  /**
+   * `provider/model` that writes compaction summaries. Absent: the conversation's own model (the
+   * default, and usually right: it reuses the model's warm cache).
+   */
+  compactModel?: string
+  /** Draw a torn-receipt divider in the conversation where it was compacted. Absent: on. */
+  compactDivider?: boolean
 }
+
+export const IDLE_COMPACT_HOURS = [0, 1, 2, 4, 8, 12, 24] as const
+export type IdleCompactHours = (typeof IDLE_COMPACT_HOURS)[number]
+export const IDLE_COMPACT_DEFAULT_HOURS: IdleCompactHours = 4
 
 /** The points the user can pick for compacting the conversation. */
 export const COMPACT_AT_TOKENS = [300_000, 400_000, 500_000, 1_000_000] as const
@@ -784,6 +901,12 @@ export interface SettingsPatch {
   providers?: Record<string, CustomProvider | null>
   /** null: back to the agent's default. */
   compactAt?: CompactAtTokens | null
+  /** null: back to the default (4 hours). */
+  idleCompactHours?: IdleCompactHours | null
+  /** null: summaries by the conversation's own model. */
+  compactModel?: string | null
+  /** null: back to the default (on). */
+  compactDivider?: boolean | null
 }
 
 /** PUT /v1/settings/credentials/:name (auth). DELETE removes it. Both answer a CredentialStatus. */
@@ -869,6 +992,18 @@ export function parseSettingsPatch(value: unknown): SettingsPatch | { error: str
   if (value.compactAt !== undefined) {
     if (value.compactAt !== null && !COMPACT_AT_TOKENS.includes(value.compactAt as CompactAtTokens)) return { error: `compactAt must be one of ${COMPACT_AT_TOKENS.join(', ')}, or null` }
     patch.compactAt = value.compactAt as CompactAtTokens | null
+  }
+  if (value.idleCompactHours !== undefined) {
+    if (value.idleCompactHours !== null && !IDLE_COMPACT_HOURS.includes(value.idleCompactHours as IdleCompactHours)) return { error: `idleCompactHours must be one of ${IDLE_COMPACT_HOURS.join(', ')}, or null` }
+    patch.idleCompactHours = value.idleCompactHours as IdleCompactHours | null
+  }
+  if (value.compactModel !== undefined) {
+    if (value.compactModel !== null && (typeof value.compactModel !== 'string' || !value.compactModel.includes('/') || value.compactModel.length > 200)) return { error: 'compactModel must be "provider/model", or null' }
+    patch.compactModel = value.compactModel === null ? null : (value.compactModel as string).trim()
+  }
+  if (value.compactDivider !== undefined) {
+    if (value.compactDivider !== null && typeof value.compactDivider !== 'boolean') return { error: 'compactDivider must be true, false or null' }
+    patch.compactDivider = value.compactDivider as boolean | null
   }
   if (value.providers !== undefined) {
     if (!isObject(value.providers)) return { error: 'providers must be an object' }
@@ -1229,6 +1364,27 @@ export interface FeedStatePatch {
 export interface AgentFeedState extends FeedState {
   model: { provider: string; model: string; reasoning?: string }
 }
+
+/**
+ * GET /v1/agent/activity (agent credential): when the user last did something (sent a message),
+ * for background work that waits until they are away (the 回顾 recap), with the model they chose.
+ */
+export interface AgentActivity {
+  lastUserAt?: number
+  lastRecapAt?: number
+  model?: { provider: string; model: string; reasoning?: ReasoningEffort }
+  timeZone?: string
+}
+
+/** POST /v1/agent/recap (agent credential): post a recap to the conversation (a `recap` event). */
+export interface AgentRecapInput {
+  title: string
+  /** Markdown, up to RECAP_TEXT_LIMIT characters. */
+  text: string
+  /** What it looked at, e.g. `GitHub`, `Notion`. */
+  sources?: string[]
+}
+export const RECAP_TEXT_LIMIT = 8000
 
 /** GET /v1/agent/history?since=<seq>&limit=<n>: the conversation's words, for the profile (USER.md). */
 export interface AgentHistoryResponse {

@@ -82,6 +82,17 @@ export const PLUGIN_CATALOG: readonly CatalogEntry[] = [
     ],
     keys: [],
   },
+  {
+    id: 'recap',
+    name: '回顾',
+    description:
+      '你不在的时候，Circle 派一个只能读、不能改的 subagent，看看你最近在 GitHub、Notion、Gmail、Hugging Face 上的工作，写一份回顾发到对话里：最近做了什么、有什么要留意、有没有漏掉的事或安全漏洞。只用你设成「允许」的读取工具，一次最多看 12 步',
+    tools: [
+      { name: 'recap_latest', title: '看上次的回顾', description: '读最近一次回顾的全文', access: 'read', defaultPolicy: 'allow' },
+      { name: 'recap_run', title: '现在回顾一次', description: '不等你离开，现在就在后台做一次回顾', access: 'write', defaultPolicy: 'allow' },
+    ],
+    keys: [],
+  },
 ]
 
 const POLICIES: readonly ToolPolicy[] = ['allow', 'ask', 'deny']

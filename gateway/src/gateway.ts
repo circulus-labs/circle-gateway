@@ -3,6 +3,8 @@
 //   client entry (public)     GET /v1/info · POST /v1/pair · GET/DELETE /v1/devices · GET /v1/history
 //                             GET /v1/connectors · POST /v1/connectors/:id/connect · DELETE /v1/connectors/:id
 //                             PUT /v1/connectors/:id/tools/:tool (a tool's allow / ask / deny)
+//                             PUT /v1/connectors/:id/token (GitHub, Notion, Hugging Face: a personal token)
+//                             GET/POST /v1/extensions · PUT/DELETE /v1/extensions/:id (installed packages, relayed to agent-host)
 //                             GET /v1/plugins · PUT /v1/plugins/:id (on / off) · PUT /v1/plugins/:id/tools/:tool
 //                             PUT/DELETE /v1/plugins/:id/keys/:name (relayed to the agent's credential store)
 //                             POST /v1/attachments · GET /v1/attachments/:id
@@ -28,6 +30,7 @@
 //                             GET/POST /v1/agent/feeds · PUT /v1/agent/feeds/:id/image · GET/PUT /v1/agent/feeds/state
 //                             GET /v1/agent/history (the conversation's words, for the user profile)
 //                             GET /v1/agent/mail (recent mail alerts, for the morning brief)
+//                             GET /v1/agent/activity · POST /v1/agent/recap (the 回顾 plugin)
 //
 // Multi-tenant mode (SaaS, with circle-server) will route by user; not built yet.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -74,6 +77,12 @@ import {
   type PluginEnabledRequest,
   type PluginsResponse,
   type ConnectorsResponse,
+  type ConnectorTokenRequest,
+  type AgentActivity,
+  type ExtensionPatch,
+  type ExtensionsResponse,
+  parseExtensionInstall,
+  RECAP_TEXT_LIMIT,
   type InfoResponse,
   type PairResponse,
   type Reminder,
@@ -238,6 +247,7 @@ export class Gateway {
 
   async stop(): Promise<void> {
     this.reminders.stop()
+    this.conversation.stop()
     for (const ws of this.clientWss.clients) ws.close(1012, 'gateway restarting')
     for (const ws of this.linkWss.clients) ws.close(1012, 'gateway restarting')
     this.conversation.agent.close(1012, 'gateway restarting')
@@ -302,6 +312,27 @@ export class Gateway {
     if (route.startsWith(`${req.method} /v1/agent/feeds`)) return this.onAgentFeeds(req, res, route)
     if (route === 'GET /v1/agent/history') return this.onAgentHistory(req, res)
     if (route === 'GET /v1/agent/mail') return this.onAgentMail(req, res)
+    if (route === 'GET /v1/agent/activity') {
+      const settings = this.settings.get()
+      const ref = parseModelRef(settings.model)
+      const body: AgentActivity = { ...this.conversation.activitySummary(), model: { provider: ref.provider, model: ref.model, ...(settings.reasoning ? { reasoning: settings.reasoning } : {}) } }
+      return json(res, 200, body)
+    }
+    if (route === 'POST /v1/agent/recap') {
+      let body: any
+      try {
+        body = await readJson(req, 64 * 1024)
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 200) : ''
+      const text = typeof body?.text === 'string' ? body.text.trim().slice(0, RECAP_TEXT_LIMIT) : ''
+      if (!title || !text) return json(res, 400, { error: 'invalid', message: 'title and text are required' })
+      const sources = (Array.isArray(body?.sources) ? body.sources : []).filter((x: unknown): x is string => typeof x === 'string' && x.trim() !== '').map((x: string) => x.trim().slice(0, 40)).slice(0, 10)
+      const event = this.conversation.recap({ title, text, sources })
+      void this.push.notifyAll({ kind: 'recap', title, body: firstLine(text), tag: `recap:${event.seq}`, sentAt: Date.now() })
+      return json(res, 200, { seq: event.seq })
+    }
     json(res, 404, { error: 'not found' })
   }
 
@@ -504,6 +535,53 @@ export class Gateway {
     }
   }
 
+  /** Packages the user installs from Settings (+): kept by agent-host, relayed here. */
+  private async onExtensions(req: IncomingMessage, res: ServerResponse, route: string, deviceId: string): Promise<void> {
+    const fail = (error: unknown) => {
+      if (!(error instanceof SettingsError)) throw error
+      json(res, error.status, { error: error.code, message: error.message })
+    }
+    try {
+      if (route === 'GET /v1/extensions') {
+        let supported = true
+        let extensions: ExtensionsResponse['extensions'] | undefined
+        try {
+          extensions = await this.conversation.extensions()
+        } catch (error) {
+          if (!(error instanceof SettingsError) || error.status !== 501) throw error
+          supported = false
+        }
+        const body: ExtensionsResponse = { extensions: extensions ?? [], agent: { connected: this.conversation.agent.connected, supported } }
+        return json(res, 200, body)
+      }
+      let body: unknown
+      if (req.method !== 'DELETE') {
+        try {
+          body = JSON.parse(await readBody(req))
+        } catch {
+          return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+        }
+      }
+      if (route === 'POST /v1/extensions') {
+        const request = parseExtensionInstall(body)
+        if ('error' in request) return json(res, 400, { error: 'invalid', message: request.error })
+        this.log(`device ${deviceId} installs ${request.kind} ${request.source}:${request.spec}`)
+        return json(res, 201, await this.conversation.installExtension(request))
+      }
+      const id = decodeURIComponent(route.slice(route.lastIndexOf('/') + 1))
+      if (req.method === 'DELETE') {
+        await this.conversation.removeExtension(id)
+        this.log(`device ${deviceId} removed the installed package ${id}`)
+        return json(res, 200, { ok: true })
+      }
+      const enabled = (body as Partial<ExtensionPatch> | undefined)?.enabled
+      if (typeof enabled !== 'boolean') return json(res, 400, { error: 'invalid', message: 'enabled must be true or false' })
+      return json(res, 200, await this.conversation.setExtensionEnabled(id, enabled))
+    } catch (error) {
+      return fail(error)
+    }
+  }
+
   /** A plugin's key: checked against the catalog, then relayed like a model key (never kept here). */
   private async onPluginKey(req: IncomingMessage, res: ServerResponse, deviceId: string, method: 'PUT' | 'DELETE', id: string, name: string): Promise<void> {
     try {
@@ -684,7 +762,7 @@ export class Gateway {
         version: this.options.version,
         protocol: PROTOCOL_VERSION,
         pairing: ['setup-code'],
-        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', 'push', ...(this.browserd ? (['secrets', 'browser', 'browser-input', 'browser-link'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
+        features: ['reminders', 'tasks', 'feeds', 'settings', 'papers', 'plugins', 'push', 'extensions', ...(this.browserd ? (['secrets', 'browser', 'browser-input', 'browser-link'] as const) : []), ...(this.options.e2e ? (['e2e-pairing'] as const) : [])],
       }
       const relay = this.options.e2e?.relay?.()
       if (relay) info.relay = relay
@@ -796,6 +874,20 @@ export class Gateway {
       }
       return this.connectorCall(res, () => this.connectors.setPolicy(policy[1]!, policy[2]!, body?.policy))
     }
+    const personal = /^PUT \/v1\/connectors\/([\w-]+)\/token$/.exec(route)
+    if (personal) {
+      let body: Partial<ConnectorTokenRequest> | undefined
+      try {
+        body = JSON.parse(await readBody(req)) as Partial<ConnectorTokenRequest>
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      return this.connectorCall(res, async () => {
+        const info = await this.connectors.setToken(personal[1]!, body)
+        this.log(`device ${deviceId} connected ${personal[1]} with a personal token`)
+        return info
+      })
+    }
     const disconnect = /^DELETE \/v1\/connectors\/([\w-]+)$/.exec(route)
     if (disconnect) {
       return this.connectorCall(res, async () => {
@@ -824,6 +916,7 @@ export class Gateway {
         pluginTool ? this.plugins.setPolicy(pluginTool[1]!, pluginTool[2]!, body?.policy, keys) : this.plugins.setEnabled(pluginSwitch![1]!, body?.enabled, keys),
       )
     }
+    if (route === 'GET /v1/extensions' || route === 'POST /v1/extensions' || /^(PUT|DELETE) \/v1\/extensions\/[\w.-]+$/.test(route)) return this.onExtensions(req, res, route, deviceId)
     if (route.startsWith(`${req.method} /v1/secrets`)) return this.onSecrets(req, res, route, deviceId)
     if (route === 'GET /v1/browser/provider' || route === 'PUT /v1/browser/provider') return this.onBrowserProvider(req, res, route)
     const credentialAnswer = /^POST \/v1\/cards\/(card_[\w-]+)\/credential$/.exec(route)
@@ -1452,6 +1545,12 @@ function reminderPush(reminder: Reminder): PushPayload {
 }
 
 /** Mail the watch picked: who and what about, never the mail itself. */
+/** The first non-empty line of a markdown text, without its markup, for a notification. */
+function firstLine(text: string): string {
+  const line = text.split('\n').map(l => l.replace(/^[#>*\-\s]+/, '').trim()).find(l => l !== '') ?? ''
+  return line.length > 140 ? `${line.slice(0, 139)}…` : line
+}
+
 function mailPush(alerts: MailAlert[]): PushPayload {
   const sender = (from: string) => from.replace(/\s*<[^>]*>\s*$/, '').replace(/^"|"$/g, '').trim() || from
   const first = alerts[0]!

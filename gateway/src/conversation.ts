@@ -21,6 +21,8 @@ import {
   type ConversationEvent,
   type ErrorCode,
   type CredentialStatus,
+  type ExtensionInfo,
+  type ExtensionInstallRequest,
   type ModelSettings,
   type MailAlert,
   type Reminder,
@@ -84,6 +86,13 @@ const MAX_REPLAY = 1000
 /** Saving a large file in the container can take a while over a slow link. */
 const ATTACHMENT_SAVE_TIMEOUT_MS = 120_000
 const SETTINGS_CALL_TIMEOUT_MS = 15_000
+/** Installing a package downloads it and may run npm; give it time. */
+const EXTENSION_INSTALL_TIMEOUT_MS = 5 * 60_000
+/** How often the idle check looks. */
+const IDLE_CHECK_MS = 60_000
+/** A /compact can take a model call over a long history. */
+const COMPACT_TIMEOUT_MS = 10 * 60_000
+const IDLE_TRIED_KEY = 'idle_compact_tried_seq'
 
 type Phase = 'starting' | 'ready' | 'restarting' | 'unavailable'
 
@@ -129,6 +138,11 @@ export class Conversation {
   private readonly answeringCredential = new Set<string>()
   // Browser cards (see requestBrowserHandoff): the tool call waiting on each.
   private readonly browserWaiters = new Map<string, (outcome: BrowserHandoffOutcome) => void>()
+  /** The gateway asked for a /compact because the user is away, and it has not answered yet. */
+  private idleCompacting = false
+  private readonly idleTimer: ReturnType<typeof setInterval>
+  /** Installed packages changed while a turn ran: restart the runtime once it is idle. */
+  private pendingExtensionRestart = false
 
   constructor(private readonly options: ConversationOptions) {
     this.store = options.store
@@ -144,6 +158,41 @@ export class Conversation {
     )
     // Credential cards from before a restart: nothing polls for them any more.
     for (const stored of this.store.openCards()) if (stored.card.kind === 'credential' || stored.card.kind === 'browser') this.closeCard(stored.card.id, 'aborted')
+    this.idleTimer = setInterval(() => void this.checkIdle(), IDLE_CHECK_MS)
+    this.idleTimer.unref?.()
+  }
+
+  stop(): void {
+    clearInterval(this.idleTimer)
+  }
+
+  /**
+   * Compacts the conversation once the user has been away for the chosen number of hours
+   * (ModelSettings.idleCompactHours), so their next message starts from a short context instead
+   * of a cold, long one. Only when the agent is ready and idle with nothing queued, and once per
+   * absence: not again until the user has written since. Answers whether it asked.
+   */
+  async checkIdle(now = Date.now()): Promise<boolean> {
+    const hours = this.options.settings.idleCompactHours()
+    if (hours <= 0 || this.idleCompacting) return false
+    if (!this.agent.connected || this.phase !== 'ready' || this.activity !== 'idle' || this.store.outbox().length > 0) return false
+    const lastUser = this.store.lastEventOfKind('user_message')
+    if (!lastUser || now - lastUser.time < hours * 3_600_000) return false
+    const lastCompact = this.store.lastEventOfKind('compacted')
+    if (lastCompact && lastCompact.seq > lastUser.seq) return false
+    if (this.store.getMeta(IDLE_TRIED_KEY) === String(lastUser.seq)) return false
+    this.store.setMeta(IDLE_TRIED_KEY, String(lastUser.seq))
+    this.idleCompacting = true
+    this.log(`user away ${hours}h: compacting the conversation`)
+    try {
+      // session/query understands dsh's own commands; /compact is not a user message.
+      await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks: [{ type: 'text', text: '/compact' }] }, COMPACT_TIMEOUT_MS)
+    } catch (error) {
+      this.log(`idle compaction failed: ${(error as Error).message}`)
+    } finally {
+      this.idleCompacting = false
+    }
+    return true
   }
 
   status(): AgentStatus {
@@ -263,7 +312,9 @@ export class Conversation {
         if (params?.sessionId !== this.options.sessionId) return void translateSessionEvent(params?.event, this.pendingTools)
         const event = params.event
         if (event?.type === 'tool/call' && SUBAGENT_TOOLS.has(String(event.data?.name))) this.delegations.push(delegationDescription(event.data?.arguments))
-        for (const translated of translateSessionEvent(event, this.pendingTools)) this.record(translated)
+        for (const translated of translateSessionEvent(event, this.pendingTools)) {
+          this.record(translated.kind === 'compacted' && this.idleCompacting ? { ...translated, trigger: 'idle' } : translated)
+        }
         return
       }
       case 'subagent.started': {
@@ -288,6 +339,7 @@ export class Conversation {
         this.activity = params.status === 'running' ? 'running' : 'idle'
         if (this.phase === 'ready') this.broadcastStatus()
         if (this.activity === 'idle' && this.pendingApply) void this.applySettings(this.pendingApply)
+        if (this.activity === 'idle' && this.pendingExtensionRestart) void this.restartForExtensions()
         return
       case 'user-question.cancelled': {
         const card = this.store.openCards().find(c => c.requestId === params?.requestId)
@@ -717,6 +769,79 @@ export class Conversation {
     const event = this.record({ kind: 'mail_alert', connector, alerts })
     this.store.enqueuePrompt({ clientId: `mail:${connector}:${event.seq}`, text: mailPrompt(alerts, now), seq: event.seq, attachments: [] })
     void this.flushOutbox()
+  }
+
+  /** A recap the 回顾 plugin wrote while the user was away: shown in the conversation as is. */
+  recap(input: { title: string; text: string; sources?: string[] }): ConversationEvent {
+    return this.record({ kind: 'recap', title: input.title, text: input.text, ...(input.sources?.length ? { sources: input.sources } : {}) })
+  }
+
+  /** When the user last wrote, and the last recap: for background work that waits until they are away. */
+  activitySummary(): { lastUserAt?: number; lastRecapAt?: number } {
+    const user = this.store.lastEventOfKind('user_message')
+    const recap = this.store.lastEventOfKind('recap')
+    return { ...(user ? { lastUserAt: user.time } : {}), ...(recap ? { lastRecapAt: recap.time } : {}) }
+  }
+
+  // ------------------------------------------------------------------ installed plugins and connectors
+
+  /**
+   * The packages the user installed, as agent-host keeps them. Undefined while the agent is
+   * offline; throws SettingsError(501) for an agent that cannot install packages.
+   */
+  async extensions(): Promise<ExtensionInfo[] | undefined> {
+    if (!this.agent.connected) return undefined
+    const answer = await this.extensionCall('circle/extensions.list', {}, SETTINGS_CALL_TIMEOUT_MS)
+    return Array.isArray(answer?.extensions) ? (answer.extensions as ExtensionInfo[]) : []
+  }
+
+  async installExtension(request: ExtensionInstallRequest): Promise<ExtensionInfo> {
+    const answer = await this.extensionCall('circle/extensions.install', request, EXTENSION_INSTALL_TIMEOUT_MS)
+    this.requestExtensionRestart()
+    return answer.extension as ExtensionInfo
+  }
+
+  async setExtensionEnabled(id: string, enabled: boolean): Promise<ExtensionInfo> {
+    const answer = await this.extensionCall('circle/extensions.set', { id, enabled }, SETTINGS_CALL_TIMEOUT_MS)
+    this.requestExtensionRestart()
+    return answer.extension as ExtensionInfo
+  }
+
+  async removeExtension(id: string): Promise<void> {
+    await this.extensionCall('circle/extensions.remove', { id }, SETTINGS_CALL_TIMEOUT_MS)
+    this.requestExtensionRestart()
+  }
+
+  private async extensionCall(method: string, params: unknown, timeoutMs: number): Promise<any> {
+    if (!this.agent.connected) throw new SettingsError(503, 'agent_offline', 'Circle 的 agent 现在不在线，等它连上再试。')
+    try {
+      return await this.agent.request(method, params, timeoutMs)
+    } catch (error) {
+      const e = error as RpcError
+      if (e.code === -32601) throw new SettingsError(501, 'unsupported', '这个版本的 agent 还不能安装插件，先更新 Circle。')
+      if (e.code === -32602) throw new SettingsError(400, 'invalid', e.message)
+      if (e.code === -32004) throw new SettingsError(404, 'not_found', e.message)
+      throw new SettingsError(409, 'install_failed', e.message)
+    }
+  }
+
+  /** Packages load when dsh starts: restart it now if idle, else when the turn ends. */
+  private requestExtensionRestart(): void {
+    if (this.activity === 'running') {
+      this.pendingExtensionRestart = true
+      return
+    }
+    void this.restartForExtensions()
+  }
+
+  private async restartForExtensions(): Promise<void> {
+    this.pendingExtensionRestart = false
+    try {
+      await this.agent.request('circle/runtime.restart', undefined, 30_000)
+      this.log('runtime restarting to load the installed plugins')
+    } catch (error) {
+      this.log(`could not restart the runtime for plugins: ${(error as Error).message}`)
+    }
   }
 
   /** Live, non-history frames (reminder changes) for every synced device. */

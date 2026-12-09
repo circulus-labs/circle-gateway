@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import {
   customKeyName,
+  IDLE_COMPACT_DEFAULT_HOURS,
   parseCustomProvider,
   REASONING_EFFORTS,
   type CustomProvider,
@@ -118,10 +119,17 @@ export class ModelSettingsStore {
     else if (patch.reasoning !== undefined) next.reasoning = patch.reasoning
     if (patch.compactAt === null) delete next.compactAt
     else if (patch.compactAt !== undefined) next.compactAt = patch.compactAt
+    if (patch.idleCompactHours === null) delete next.idleCompactHours
+    else if (patch.idleCompactHours !== undefined) next.idleCompactHours = patch.idleCompactHours
+    if (patch.compactModel === null) delete next.compactModel
+    else if (patch.compactModel !== undefined) next.compactModel = patch.compactModel
+    if (patch.compactDivider === null || patch.compactDivider === true) delete next.compactDivider
+    else if (patch.compactDivider !== undefined) next.compactDivider = patch.compactDivider
     this.check(next, catalog)
     const modelChanged = next.model !== current.model || next.reasoning !== current.reasoning
     const providersChanged = this.agentHash(next) !== this.agentHash(current)
-    if (!modelChanged && !providersChanged) return { settings: current, modelChanged, providersChanged }
+    // The idle point and the divider only matter here; nothing goes to the agent for them.
+    if (!modelChanged && !providersChanged && JSON.stringify(next) === JSON.stringify(current)) return { settings: current, modelChanged, providersChanged }
     return { settings: this.save(next), modelChanged, providersChanged }
   }
 
@@ -153,9 +161,26 @@ export class ModelSettingsStore {
     return routes
   }
 
-  /** When to compact the conversation, for the settings file; undefined: the agent's default. */
-  agentCompaction(settings = this.get()): { thresholdTokens: number } | undefined {
-    return settings.compactAt ? { thresholdTokens: settings.compactAt } : undefined
+  /**
+   * When to compact the conversation and which model writes the summary, for the settings file;
+   * undefined: the agent's defaults (80% of the window, the conversation's own model).
+   */
+  agentCompaction(settings = this.get()): { thresholdTokens?: number; summarization?: { provider: string; model: string } } | undefined {
+    let summarization: { provider: string; model: string } | undefined
+    if (settings.compactModel) {
+      try {
+        summarization = parseModelRef(settings.compactModel)
+      } catch {
+        // checked when set; a broken one means the default
+      }
+    }
+    if (!settings.compactAt && !summarization) return undefined
+    return { ...(settings.compactAt ? { thresholdTokens: settings.compactAt } : {}), ...(summarization ? { summarization } : {}) }
+  }
+
+  /** Hours of the user being away after which the conversation is compacted; 0: never. */
+  idleCompactHours(settings = this.get()): number {
+    return settings.idleCompactHours ?? IDLE_COMPACT_DEFAULT_HOURS
   }
 
   agentHash(settings = this.get()): string {
@@ -231,6 +256,9 @@ export class ModelSettingsStore {
         providers: current.providers,
         ...(current.reasoning ? { reasoning: current.reasoning } : {}),
         ...(current.compactAt ? { compactAt: current.compactAt } : {}),
+        ...(current.idleCompactHours !== undefined ? { idleCompactHours: current.idleCompactHours } : {}),
+        ...(current.compactModel ? { compactModel: current.compactModel } : {}),
+        ...(current.compactDivider !== undefined ? { compactDivider: current.compactDivider } : {}),
       }
       if (part.model !== undefined) {
         if (typeof part.model !== 'string') throw new Error('model must be "provider/model"')
@@ -285,6 +313,19 @@ export class ModelSettingsStore {
 
   /** The model must parse, and (when the catalog is known) be one the agent can run with that effort. */
   private check(settings: ModelSettings, catalog?: AgentCatalog): void {
+    if (settings.compactModel) {
+      let summary: { provider: string; model: string }
+      try {
+        summary = parseModelRef(settings.compactModel)
+      } catch (error) {
+        throw new SettingsError(400, 'invalid', `compactModel: ${(error as Error).message}`)
+      }
+      const custom = settings.providers[summary.provider]
+      if (custom && !custom.models.includes(summary.model)) throw new SettingsError(400, 'invalid', `${summary.provider} does not list the model ${summary.model}`)
+      if (!custom && catalog && !catalog.providers.some(p => p.id === summary.provider && p.models.some(m => m.id === summary.model))) {
+        throw new SettingsError(400, 'invalid', `the agent has no model ${settings.compactModel} to write summaries with`)
+      }
+    }
     let route: { provider: string; model: string }
     try {
       route = parseModelRef(settings.model)

@@ -83,6 +83,13 @@ export function translateSessionEvent(event: any, pending: Map<string, PendingTo
           return [{ kind: 'turn_end', outcome: 'other' }]
       }
     }
+    case 'compaction/summary': {
+      // The agent replaced older history with a summary (on its own as the context filled, or for
+      // a /compact the gateway sent; the conversation marks which).
+      const items = Array.isArray(data?.shadowedSeqs) ? data.shadowedSeqs.length : undefined
+      const tokens = typeof data?.shadowedTokenCount === 'number' ? data.shadowedTokenCount : undefined
+      return [{ kind: 'compacted', trigger: 'auto', ...(items !== undefined ? { items } : {}), ...(tokens !== undefined ? { tokens } : {}) }]
+    }
     default:
       // user/message is recorded by the gateway when a client sends it; step/*, request/*,
       // system and developer messages are internal to the agent loop.
