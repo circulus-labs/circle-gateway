@@ -835,11 +835,27 @@ export const REASONING_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xh
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
 
 /** Wire protocols a custom endpoint can speak. */
-export const CUSTOM_PROVIDER_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'] as const
+export const CUSTOM_PROVIDER_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'] as const
 export type CustomProviderApi = (typeof CUSTOM_PROVIDER_APIS)[number]
 
 /** Route ids of custom endpoints: lowercase, e.g. `ollama`, `my-proxy`. */
 export const CUSTOM_PROVIDER_ID = /^[a-z][a-z0-9-]{0,31}$/
+
+/**
+ * Which model-request failures the agent retries for a provider: `normal`, the transient ones
+ * (rate limits, overload, dropped connections; dsh's default), or `always`, every failure until
+ * it succeeds or the user stops the turn. Absent: dsh's default.
+ */
+export const RETRY_MODES = ['normal', 'always'] as const
+export type RetryMode = (typeof RETRY_MODES)[number]
+
+/** One model in a provider's catalog as the user lists it. Unset sizes come from the built-in catalog, then the route's defaults. */
+export interface ModelEntry {
+  id: string
+  name?: string
+  contextWindow?: number
+  maxTokens?: number
+}
 
 /** An endpoint the user added (Ollama, vLLM, LM Studio, SiliconFlow, a proxy...). */
 export interface CustomProvider {
@@ -848,13 +864,26 @@ export interface CustomProvider {
   api: CustomProviderApi
   /** e.g. http://host.docker.internal:11434/v1 (the agent runs in a container). */
   baseURL: string
-  /** Model ids the endpoint serves. */
-  models: string[]
+  /** Models the endpoint serves. */
+  models: ModelEntry[]
   /** Whether requests carry a key (set it as credential `customKeyName(id)`); local servers often need none. */
   requiresKey: boolean
-  /** Defaults 128000 and 8192. */
+  /** Defaults for models that do not size themselves: 128000 and 8192. */
   contextWindow?: number
   maxTokens?: number
+  retry?: RetryMode
+}
+
+/**
+ * The user's changes to a built-in provider (Settings → 模型 → 自定义设置), keyed by the provider
+ * id GET /v1/models lists. Unset fields keep the built-in values.
+ */
+export interface ProviderOverride {
+  /** Another endpoint for the same protocol (a proxy, a regional endpoint). */
+  baseURL?: string
+  retry?: RetryMode
+  /** Replaces the built-in model catalog; each entry defaults its unset fields from the built-in model of the same id. */
+  models?: ModelEntry[]
 }
 
 /** The credential name of a custom endpoint's key. */
@@ -869,8 +898,10 @@ export interface ModelSettings {
   model: string
   /** Absent: the model's own default. */
   reasoning?: ReasoningEffort
-  /** Keyed by route id. */
+  /** Custom endpoints, keyed by route id. */
   providers: Record<string, CustomProvider>
+  /** Changes to built-in providers, keyed by provider id. */
+  overrides?: Record<string, ProviderOverride>
   /**
    * When a long conversation is compacted (summarised to make room), in tokens: one of
    * COMPACT_AT_TOKENS. Absent: the agent's default (80% of the model's context window). A model
@@ -976,6 +1007,8 @@ export interface SettingsPatch {
   /** null: back to the model's default. */
   reasoning?: ReasoningEffort | null
   providers?: Record<string, CustomProvider | null>
+  /** Entries set to null go back to the built-in provider as shipped. */
+  overrides?: Record<string, ProviderOverride | null>
   /** null: back to the agent's default. */
   compactAt?: CompactAtTokens | null
   /** null: back to the default (4 hours). */
@@ -1011,7 +1044,29 @@ export interface ProviderInfo {
   /** Credential name of its key; absent when it needs none. */
   keyName?: string
   custom: boolean
+  /** The models it serves: the user's list when they changed it, else the built-in catalog. */
   models: ModelInfo[]
+  /** Built-in providers: the endpoint and protocol they ship with (absent when the catalog does not say). */
+  baseURL?: string
+  api?: string
+  /** Built-in providers: the user changed them (`ModelSettings.overrides`). */
+  overridden?: boolean
+}
+
+/**
+ * POST /v1/models/discover (auth): which models an endpoint serves, for 获取可用模型. Describes a
+ * draft the user is still editing, so nothing is stored. `provider` names a built-in or custom
+ * provider (its stored key is used when `key` is absent); `api` and `baseURL` describe the
+ * endpoint (a built-in provider's own when absent). `key` is used for this request only.
+ */
+export interface ModelDiscoveryRequest {
+  provider?: string
+  api?: CustomProviderApi
+  baseURL?: string
+  key?: string
+}
+export interface ModelDiscoveryResponse {
+  models: ModelEntry[]
 }
 
 /** GET /v1/models (auth): what the agent can run. `complete` is false while the agent's catalog is unknown (offline, old image). */
@@ -1022,6 +1077,58 @@ export interface ModelsResponse {
 
 const isPositiveInt = (v: unknown, max: number) => typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= max
 
+const MAX_KEY_LENGTH = 8192
+
+/**
+ * Validates a model list: entries are ids or `{ id, name?, contextWindow?, maxTokens? }`. `where`
+ * prefixes the errors. Duplicates keep the first.
+ */
+export function parseModelEntries(where: string, value: unknown, min = 1): ModelEntry[] | { error: string } {
+  if (!Array.isArray(value)) return { error: `${where}: models must be a list` }
+  const out: ModelEntry[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    const entry = typeof item === 'string' ? { id: item } : item
+    if (!isObject(entry)) return { error: `${where}: each model is an id or { id, name?, contextWindow?, maxTokens? }` }
+    const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+    if (id === '') continue
+    if (id.length > 200 || /\s/.test(id)) return { error: `${where}: model id "${id.slice(0, 40)}" must have no spaces (200 characters at most)` }
+    if (seen.has(id)) continue
+    seen.add(id)
+    if (entry.name !== undefined && typeof entry.name !== 'string') return { error: `${where}: the name of ${id} must be text` }
+    if (entry.contextWindow !== undefined && !isPositiveInt(entry.contextWindow, 100_000_000)) return { error: `${where}: the context window of ${id} must be a positive integer` }
+    if (entry.maxTokens !== undefined && !isPositiveInt(entry.maxTokens, 10_000_000)) return { error: `${where}: the output limit of ${id} must be a positive integer` }
+    const name = typeof entry.name === 'string' ? entry.name.trim().slice(0, 100) : ''
+    out.push({
+      id,
+      ...(name && name !== id ? { name } : {}),
+      ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow as number } : {}),
+      ...(entry.maxTokens !== undefined ? { maxTokens: entry.maxTokens as number } : {}),
+    })
+  }
+  if (out.length < min || out.length > 500) return { error: min > 0 ? `${where}: list 1 to 500 models` : `${where}: list at most 500 models` }
+  return out
+}
+
+/** An http(s) endpoint without credentials in it, normalized without a trailing slash. */
+function parseBaseURL(where: string, value: unknown): string | { error: string } {
+  let url: URL
+  try {
+    url = new URL(String(value ?? '').trim())
+  } catch {
+    return { error: `${where}: baseURL must be a URL` }
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return { error: `${where}: baseURL must be http(s)` }
+  if (url.username || url.password) return { error: `${where}: put the key in its credential, not in the URL` }
+  return url.toString().replace(/\/+$/, '')
+}
+
+function parseRetry(where: string, value: unknown): RetryMode | undefined | { error: string } {
+  if (value === undefined || value === null) return undefined
+  if (!RETRY_MODES.includes(value as RetryMode)) return { error: `${where}: retry must be one of ${RETRY_MODES.join(', ')}` }
+  return value as RetryMode
+}
+
 /** Validates a custom endpoint. Returns it normalized, or an error string. */
 export function parseCustomProvider(id: string, value: unknown): CustomProvider | { error: string } {
   if (!CUSTOM_PROVIDER_ID.test(id)) return { error: `endpoint id "${id}" must be lowercase letters, digits and "-", starting with a letter` }
@@ -1029,28 +1136,71 @@ export function parseCustomProvider(id: string, value: unknown): CustomProvider 
   const name = typeof value.name === 'string' && value.name.trim() !== '' ? value.name.trim().slice(0, 60) : id
   const api = value.api ?? 'openai-completions'
   if (!CUSTOM_PROVIDER_APIS.includes(api as CustomProviderApi)) return { error: `endpoint ${id}: api must be one of ${CUSTOM_PROVIDER_APIS.join(', ')}` }
-  let baseURL: URL
-  try {
-    baseURL = new URL(String(value.baseURL ?? ''))
-  } catch {
-    return { error: `endpoint ${id}: baseURL must be a URL` }
-  }
-  if (baseURL.protocol !== 'http:' && baseURL.protocol !== 'https:') return { error: `endpoint ${id}: baseURL must be http(s)` }
-  if (baseURL.username || baseURL.password) return { error: `endpoint ${id}: put the key in its credential, not in the URL` }
-  const models = Array.isArray(value.models) ? value.models.map(m => (typeof m === 'string' ? m.trim() : '')).filter(m => m !== '') : []
-  if (models.length === 0 || models.length > 100 || models.some(m => m.length > 200 || /\s/.test(m))) return { error: `endpoint ${id}: list 1 to 100 model ids (no spaces)` }
+  const baseURL = parseBaseURL(`endpoint ${id}`, value.baseURL)
+  if (typeof baseURL !== 'string') return baseURL
+  const models = parseModelEntries(`endpoint ${id}`, value.models ?? [])
+  if ('error' in models) return models
   if (value.requiresKey !== undefined && typeof value.requiresKey !== 'boolean') return { error: `endpoint ${id}: requiresKey must be true or false` }
   if (value.contextWindow !== undefined && !isPositiveInt(value.contextWindow, 100_000_000)) return { error: `endpoint ${id}: contextWindow must be a positive integer` }
   if (value.maxTokens !== undefined && !isPositiveInt(value.maxTokens, 10_000_000)) return { error: `endpoint ${id}: maxTokens must be a positive integer` }
+  const retry = parseRetry(`endpoint ${id}`, value.retry)
+  if (typeof retry === 'object') return retry
   return {
     name,
     api: api as CustomProviderApi,
-    baseURL: baseURL.toString().replace(/\/+$/, ''),
-    models: [...new Set(models)],
+    baseURL,
+    models,
     requiresKey: value.requiresKey ?? true,
     ...(value.contextWindow !== undefined ? { contextWindow: value.contextWindow as number } : {}),
     ...(value.maxTokens !== undefined ? { maxTokens: value.maxTokens as number } : {}),
+    ...(retry ? { retry } : {}),
   }
+}
+
+/** Validates a change to a built-in provider. Empty fields are left out; an override with none left is `{}`. */
+export function parseProviderOverride(id: string, value: unknown): ProviderOverride | { error: string } {
+  if (!isObject(value)) return { error: `provider ${id}: the override must be an object` }
+  const out: ProviderOverride = {}
+  if (value.baseURL !== undefined && value.baseURL !== null && String(value.baseURL).trim() !== '') {
+    const baseURL = parseBaseURL(`provider ${id}`, value.baseURL)
+    if (typeof baseURL !== 'string') return baseURL
+    out.baseURL = baseURL
+  }
+  const retry = parseRetry(`provider ${id}`, value.retry)
+  if (typeof retry === 'object') return retry
+  if (retry) out.retry = retry
+  if (value.models !== undefined && value.models !== null) {
+    const models = parseModelEntries(`provider ${id}`, value.models)
+    if ('error' in models) return models
+    out.models = models
+  }
+  return out
+}
+
+/** Validates a POST /v1/models/discover body. */
+export function parseModelDiscoveryRequest(value: unknown): ModelDiscoveryRequest | { error: string } {
+  if (!isObject(value)) return { error: 'send a JSON object' }
+  const out: ModelDiscoveryRequest = {}
+  if (value.provider !== undefined) {
+    if (typeof value.provider !== 'string' || value.provider.length === 0 || value.provider.length > 64) return { error: 'provider must be a provider id' }
+    out.provider = value.provider
+  }
+  if (value.api !== undefined) {
+    if (!CUSTOM_PROVIDER_APIS.includes(value.api as CustomProviderApi)) return { error: `api must be one of ${CUSTOM_PROVIDER_APIS.join(', ')}` }
+    out.api = value.api as CustomProviderApi
+  }
+  if (value.baseURL !== undefined && String(value.baseURL).trim() !== '') {
+    const baseURL = parseBaseURL('discover', value.baseURL)
+    if (typeof baseURL !== 'string') return baseURL
+    out.baseURL = baseURL
+  }
+  if (value.key !== undefined && value.key !== '') {
+    // Printable ASCII is what an HTTP header can carry; the value is never echoed back.
+    if (typeof value.key !== 'string' || value.key.trim().length > MAX_KEY_LENGTH || !/^[\x21-\x7E]+$/.test(value.key.trim())) return { error: 'the key must be printable characters without spaces' }
+    out.key = value.key.trim()
+  }
+  if (!out.provider && !out.baseURL) return { error: 'name a provider or a baseURL' }
+  return out
 }
 
 /** Validates the shape of a PATCH /v1/settings body (the gateway checks the model against the agent's catalog). */
@@ -1084,6 +1234,19 @@ export function parseSettingsPatch(value: unknown): SettingsPatch | { error: str
       const parsed = parseContextSettings(value.context)
       if ('error' in parsed) return parsed
       patch.context = parsed.context
+    }
+  }
+  if (value.overrides !== undefined) {
+    if (!isObject(value.overrides)) return { error: 'overrides must be an object' }
+    patch.overrides = {}
+    for (const [id, entry] of Object.entries(value.overrides)) {
+      if (entry === null) {
+        patch.overrides[id] = null
+        continue
+      }
+      const parsed = parseProviderOverride(id, entry)
+      if ('error' in parsed) return parsed
+      patch.overrides[id] = parsed
     }
   }
   if (value.providers !== undefined) {

@@ -16,13 +16,18 @@ import {
   REASONING_EFFORTS,
   type ContextSettings,
   type CustomProvider,
+  type ModelDiscoveryRequest,
+  type ModelEntry,
+  type ModelInfo,
   type ModelSettings,
+  type ProviderOverride,
+  type RetryMode,
   type ModelsResponse,
   type ProviderInfo,
   type ReasoningEffort,
   type SettingsPatch,
 } from '@circle/protocol'
-import { parseModelRef } from './model-ref.js'
+import { parseModelRef, PROVIDER_ALIASES } from './model-ref.js'
 import type { Store } from './store.js'
 
 const SETTINGS_KEY = 'model_settings'
@@ -43,7 +48,7 @@ const RESERVED_ROUTES = new Set([
 
 export class SettingsError extends Error {
   constructor(
-    readonly status: 400 | 404 | 409 | 501 | 503,
+    readonly status: 400 | 404 | 409 | 501 | 502 | 503,
     readonly code: string,
     message: string,
   ) {
@@ -53,7 +58,7 @@ export class SettingsError extends Error {
 
 /** The agent's model catalog (`circle/models.list`), as agent-host serves it. */
 export interface AgentCatalog {
-  providers: Array<{ id: string; name: string; key?: string; models: ProviderInfo['models'] }>
+  providers: Array<{ id: string; name: string; key?: string; baseURL?: string; api?: string; models: ProviderInfo['models'] }>
 }
 
 /** What agent-host writes to the settings file for one custom endpoint (see circle-agent bundle/cordis.patch.yml). */
@@ -61,10 +66,24 @@ interface AgentRoute {
   displayName: string
   api: string
   baseURL: string
-  models: string[]
+  models: ModelEntry[]
   key?: string
   contextWindow?: number
   maxTokens?: number
+  retry?: RetryMode
+}
+
+/** The client's id of a catalog provider (`deepseek` for the `deepseek-official` route). */
+export function providerId(route: string): string {
+  return Object.keys(PROVIDER_ALIASES).find(name => PROVIDER_ALIASES[name] === route) ?? route
+}
+
+/** A user's model list over the built-in one: each entry takes the built-in model's metadata, its own fields win. */
+function mergeModels(entries: ModelEntry[], builtIn: ModelInfo[]): ModelInfo[] {
+  return entries.map(entry => {
+    const known = builtIn.find(m => m.id === entry.id)
+    return { ...(known ?? {}), id: entry.id, name: entry.name ?? known?.name ?? entry.id, ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}), ...(entry.maxTokens ? { maxTokens: entry.maxTokens } : {}) }
+  })
 }
 
 export interface ConfigImport {
@@ -105,7 +124,17 @@ export class ModelSettingsStore {
   update(patch: SettingsPatch, catalog?: AgentCatalog): { settings: ModelSettings; modelChanged: boolean; providersChanged: boolean } {
     const current = this.get()
     if (patch.revision !== current.revision) throw new SettingsError(409, 'conflict', 'settings changed on another device; reload them and try again')
-    const next: ModelSettings = { ...current, providers: { ...current.providers } }
+    const next: ModelSettings = { ...current, providers: { ...current.providers }, overrides: { ...current.overrides } }
+    if (patch.overrides) {
+      for (const [id, override] of Object.entries(patch.overrides)) {
+        if (override === null || Object.keys(override).length === 0) delete next.overrides![id]
+        else {
+          if (!this.builtIn(id, catalog)) throw new SettingsError(400, 'invalid', `"${id}" is not a built-in provider; change a custom endpoint through providers`)
+          next.overrides![id] = override
+        }
+      }
+    }
+    if (Object.keys(next.overrides!).length === 0) delete next.overrides
     if (patch.providers) {
       for (const [id, provider] of Object.entries(patch.providers)) {
         if (provider === null) delete next.providers[id]
@@ -157,9 +186,33 @@ export class ModelSettingsStore {
         ...(p.requiresKey ? { key: customKeyName(id) } : {}),
         ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}),
         ...(p.maxTokens ? { maxTokens: p.maxTokens } : {}),
+        ...(p.retry ? { retry: p.retry } : {}),
       }
     }
     return routes
+  }
+
+  /** The user's changes to built-in providers, keyed by dsh route (agent-host writes them beside the routes). */
+  agentOverrides(settings = this.get()): Record<string, ProviderOverride> | undefined {
+    const ids = Object.keys(settings.overrides ?? {}).sort()
+    if (ids.length === 0) return undefined
+    const out: Record<string, ProviderOverride> = {}
+    for (const id of ids) out[PROVIDER_ALIASES[id] ?? id] = settings.overrides![id]!
+    return out
+  }
+
+  /**
+   * The agent's catalog as the user changed it: a built-in provider whose models the user listed
+   * serves that list. This is what the settings pane shows and what models are checked against.
+   */
+  effectiveCatalog(catalog: AgentCatalog | undefined, settings = this.get()): AgentCatalog | undefined {
+    if (!catalog || !settings.overrides) return catalog
+    return {
+      providers: catalog.providers.map(p => {
+        const models = settings.overrides![providerId(p.id)]?.models
+        return models ? { ...p, models: mergeModels(models, p.models) } : p
+      }),
+    }
   }
 
   /**
@@ -193,8 +246,9 @@ export class ModelSettingsStore {
     const routes = this.agentRoutes(settings)
     const compaction = this.agentCompaction(settings)
     const context = this.agentContext(settings)
-    // Without a compaction point or context settings the hash is the routes' alone, as before they existed.
-    const hashed = compaction || context ? { providers: routes, ...(compaction ? { compaction } : {}), ...(context ? { context } : {}) } : routes
+    const overrides = this.agentOverrides(settings)
+    // Without compaction, context or overrides the hash is the routes' alone, as before they existed.
+    const hashed = compaction || context || overrides ? { providers: routes, ...(compaction ? { compaction } : {}), ...(context ? { context } : {}), ...(overrides ? { overrides } : {}) } : routes
     return createHash('sha256').update(JSON.stringify(hashed)).digest('hex').slice(0, 32)
   }
 
@@ -214,11 +268,58 @@ export class ModelSettingsStore {
 
   /** Every provider and model the agent can run: its catalog, then the user's endpoints. */
   models(catalog?: AgentCatalog): ModelsResponse {
-    const providers: ProviderInfo[] = (catalog?.providers ?? []).map(p => ({ id: p.id === 'deepseek-official' ? 'deepseek' : p.id, name: p.name, ...(p.key ? { keyName: p.key } : {}), custom: false, models: p.models }))
-    for (const [id, p] of Object.entries(this.get().providers)) {
-      providers.push({ id, name: p.name, ...(p.requiresKey ? { keyName: customKeyName(id) } : {}), custom: true, models: p.models.map(m => ({ id: m, name: m })) })
+    const settings = this.get()
+    const providers: ProviderInfo[] = (this.effectiveCatalog(catalog, settings)?.providers ?? []).map(p => {
+      const id = providerId(p.id)
+      return {
+        id,
+        name: p.name,
+        ...(p.key ? { keyName: p.key } : {}),
+        custom: false,
+        models: p.models,
+        ...(p.baseURL ? { baseURL: p.baseURL } : {}),
+        ...(p.api ? { api: p.api } : {}),
+        ...(settings.overrides?.[id] ? { overridden: true } : {}),
+      }
+    })
+    for (const [id, p] of Object.entries(settings.providers)) {
+      providers.push({
+        id,
+        name: p.name,
+        ...(p.requiresKey ? { keyName: customKeyName(id) } : {}),
+        custom: true,
+        models: p.models.map(m => ({ id: m.id, name: m.name ?? m.id, ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}), ...(m.maxTokens ? { maxTokens: m.maxTokens } : {}) })),
+        baseURL: p.baseURL,
+        api: p.api,
+      })
     }
     return { providers, complete: catalog !== undefined }
+  }
+
+  /**
+   * Where 获取可用模型 asks. A built-in provider on its own endpoint answers from the catalog the
+   * agent already exported; anything else is asked over the wire by agent-host, with the stored
+   * key (`keyName`) unless the draft carries one.
+   */
+  discoveryTarget(request: ModelDiscoveryRequest, catalog?: AgentCatalog): { models: ModelEntry[] } | { api: string; baseURL: string; keyName?: string } {
+    const settings = this.get()
+    if (request.provider) {
+      const custom = settings.providers[request.provider]
+      if (custom) return { api: request.api ?? custom.api, baseURL: request.baseURL ?? custom.baseURL, ...(custom.requiresKey ? { keyName: customKeyName(request.provider) } : {}) }
+      const builtIn = catalog?.providers.find(p => providerId(p.id) === request.provider)
+      if (!builtIn) {
+        if (!request.baseURL) throw new SettingsError(404, 'not_found', catalog ? `no provider "${request.provider}"` : 'the agent is offline; try again when it is connected')
+      } else {
+        if ((!request.baseURL || request.baseURL === builtIn.baseURL) && (!request.api || request.api === builtIn.api)) {
+          return { models: builtIn.models.map(m => ({ id: m.id, ...(m.name && m.name !== m.id ? { name: m.name } : {}), ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}), ...(m.maxTokens ? { maxTokens: m.maxTokens } : {}) })) }
+        }
+        const api = request.api ?? builtIn.api
+        const baseURL = request.baseURL ?? builtIn.baseURL
+        if (!api || !baseURL) throw new SettingsError(400, 'invalid', `${builtIn.name} cannot be asked for its models; list them by hand`)
+        return { api, baseURL, ...(builtIn.key ? { keyName: builtIn.key } : {}) }
+      }
+    }
+    return { api: request.api ?? 'openai-completions', baseURL: request.baseURL! }
   }
 
   // ------------------------------------------------------------------ config.json
@@ -261,6 +362,7 @@ export class ModelSettingsStore {
         revision: current.revision,
         model: current.model,
         providers: current.providers,
+        ...(current.overrides ? { overrides: current.overrides } : {}),
         ...(current.reasoning ? { reasoning: current.reasoning } : {}),
         ...(current.compactAt ? { compactAt: current.compactAt } : {}),
         ...(current.idleCompactHours !== undefined ? { idleCompactHours: current.idleCompactHours } : {}),
@@ -315,11 +417,17 @@ export class ModelSettingsStore {
   // ------------------------------------------------------------------ helpers
 
   private reserved(id: string, catalog?: AgentCatalog): boolean {
-    return RESERVED_ROUTES.has(id) || (catalog?.providers.some(p => p.id === id) ?? false)
+    return RESERVED_ROUTES.has(id) || (catalog?.providers.some(p => p.id === id || providerId(p.id) === id) ?? false)
+  }
+
+  /** A provider id the agent's catalog serves (any reserved route while the catalog is unknown). */
+  private builtIn(id: string, catalog?: AgentCatalog): boolean {
+    return catalog ? catalog.providers.some(p => providerId(p.id) === id) : RESERVED_ROUTES.has(id)
   }
 
   /** The model must parse, and (when the catalog is known) be one the agent can run with that effort. */
-  private check(settings: ModelSettings, catalog?: AgentCatalog): void {
+  private check(settings: ModelSettings, builtIn?: AgentCatalog): void {
+    const catalog = this.effectiveCatalog(builtIn, settings)
     if (settings.compactModel) {
       let summary: { provider: string; model: string }
       try {
@@ -328,7 +436,7 @@ export class ModelSettingsStore {
         throw new SettingsError(400, 'invalid', `compactModel: ${(error as Error).message}`)
       }
       const custom = settings.providers[summary.provider]
-      if (custom && !custom.models.includes(summary.model)) throw new SettingsError(400, 'invalid', `${summary.provider} does not list the model ${summary.model}`)
+      if (custom && !custom.models.some(m => m.id === summary.model)) throw new SettingsError(400, 'invalid', `${summary.provider} does not list the model ${summary.model}`)
       if (!custom && catalog && !catalog.providers.some(p => p.id === summary.provider && p.models.some(m => m.id === summary.model))) {
         throw new SettingsError(400, 'invalid', `the agent has no model ${settings.compactModel} to write summaries with`)
       }
@@ -341,7 +449,7 @@ export class ModelSettingsStore {
     }
     const custom = settings.providers[route.provider]
     if (custom) {
-      if (!custom.models.includes(route.model)) throw new SettingsError(400, 'invalid', `${route.provider} does not list the model ${route.model}`)
+      if (!custom.models.some(m => m.id === route.model)) throw new SettingsError(400, 'invalid', `${route.provider} does not list the model ${route.model}`)
       return
     }
     if (!catalog) return
@@ -349,7 +457,9 @@ export class ModelSettingsStore {
     if (!provider) throw new SettingsError(400, 'invalid', `no provider "${route.provider}"; add it as an endpoint first`)
     const model = provider.models.find(m => m.id === route.model)
     if (!model) throw new SettingsError(400, 'invalid', `${provider.name} has no model "${route.model}"`)
-    if (settings.reasoning !== undefined && !(model.efforts ?? []).includes(settings.reasoning)) {
+    // A model the user listed that the built-in catalog does not describe may take any effort.
+    const described = builtIn?.providers.find(p => p.id === route.provider)?.models.some(m => m.id === route.model) ?? false
+    if (described && settings.reasoning !== undefined && !(model.efforts ?? []).includes(settings.reasoning)) {
       throw new SettingsError(400, 'invalid', model.efforts?.length ? `${model.id} takes reasoning ${model.efforts.join(', ')}` : `${model.id} has no reasoning setting`)
     }
   }

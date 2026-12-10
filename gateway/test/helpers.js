@@ -169,7 +169,7 @@ export async function connectClient(gw, token, { since, subprotocol = false } = 
 export const CATALOG = {
   source: 'test',
   providers: [
-    { id: 'openai', name: 'OpenAI', key: 'OPENAI_API_KEY', models: [{ id: 'gpt-6-luna', name: 'GPT-6 Luna', reasoning: true, efforts: ['off', 'low', 'medium', 'high'] }, { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', reasoning: true, efforts: ['low', 'high'] }] },
+    { id: 'openai', name: 'OpenAI', key: 'OPENAI_API_KEY', baseURL: 'https://api.openai.com/v1', api: 'openai-responses', models: [{ id: 'gpt-6-luna', name: 'GPT-6 Luna', reasoning: true, efforts: ['off', 'low', 'medium', 'high'] }, { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', reasoning: true, efforts: ['low', 'high'] }] },
     { id: 'deepseek-official', name: 'DeepSeek', key: 'DEEPSEEK_API_KEY', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }] },
   ],
 }
@@ -287,6 +287,7 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         state.settings = frame.params.providers
         state.compaction = frame.params.compaction
         state.context = frame.params.context
+        state.overrides = frame.params.overrides
         if (changed) state.applies += 1
         reply({ changed, restarting: changed })
         if (changed) restart()
@@ -309,6 +310,14 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
       case 'circle/models.list':
         if (!settings) break
         return reply(catalog)
+      case 'circle/models.discover': {
+        if (!settings) break
+        // Echoes what it was asked, minus the key (whether one came is all a test needs).
+        const { key, ...asked } = frame.params
+        state.discovered = { ...asked, withKey: key !== undefined }
+        if (String(asked.baseURL).includes('unreachable')) return send({ id: frame.id, error: { code: -32000, message: 'could not reach the endpoint' } })
+        return reply({ models: [{ id: 'listed-a' }, { id: 'listed-b', contextWindow: 32000 }] })
+      }
       case 'circle/runtime.restart':
         reply({})
         restart()

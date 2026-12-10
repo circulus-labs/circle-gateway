@@ -25,6 +25,7 @@ import {
   type CredentialStatus,
   type ExtensionInfo,
   type ExtensionInstallRequest,
+  type ModelEntry,
   type ModelSettings,
   type MailAlert,
   type Reminder,
@@ -89,6 +90,8 @@ const MAX_REPLAY = 1000
 /** Saving a large file in the container can take a while over a slow link. */
 const ATTACHMENT_SAVE_TIMEOUT_MS = 120_000
 const SETTINGS_CALL_TIMEOUT_MS = 15_000
+/** agent-host bounds its endpoint request below this. */
+const DISCOVER_CALL_TIMEOUT_MS = 30_000
 /** Installing a package downloads it and may run npm; give it time. */
 const EXTENSION_INSTALL_TIMEOUT_MS = 5 * 60_000
 /** How often the idle check looks. */
@@ -699,12 +702,13 @@ export class Conversation {
     const routes = this.options.settings.agentRoutes()
     const compaction = this.options.settings.agentCompaction()
     const context = this.options.settings.agentContext()
+    const overrides = this.options.settings.agentOverrides()
     // A fresh container has no settings file, which means no endpoints and the default compaction: nothing to restart for.
-    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0 && !compaction && !context)) return 'ok'
+    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0 && !compaction && !context && !overrides)) return 'ok'
     try {
       const result = await this.agent.request<{ restarting?: boolean }>(
         'circle/settings.apply',
-        { hash, providers: routes, ...(compaction ? { compaction } : {}), ...(context ? { context } : {}) },
+        { hash, providers: routes, ...(compaction ? { compaction } : {}), ...(context ? { context } : {}), ...(overrides ? { overrides } : {}) },
         SETTINGS_CALL_TIMEOUT_MS,
       )
       this.log('sent the model endpoints to the agent')
@@ -807,6 +811,24 @@ export class Conversation {
     } catch (error) {
       const e = error as RpcError
       throw new SettingsError(e.code === -32602 ? 400 : 503, e.code === -32602 ? 'invalid' : 'agent_unavailable', e.message)
+    }
+  }
+
+  /**
+   * Asks agent-host which models an endpoint serves (`circle/models.discover`). It runs in the
+   * container, so `localhost` and `host.docker.internal` mean what they mean to the agent. The key
+   * is passed through and not kept.
+   */
+  async discoverModels(params: { api: string; baseURL: string; key?: string; keyName?: string }): Promise<ModelEntry[]> {
+    if (!this.agent.connected) throw new SettingsError(503, 'agent_offline', 'the agent is offline; try again when it is connected')
+    if (!this.agentSupported) throw new SettingsError(501, 'agent_outdated', 'this agent image cannot list models yet; update circle-agent')
+    try {
+      const result = await this.agent.request<{ models?: ModelEntry[] }>('circle/models.discover', params, DISCOVER_CALL_TIMEOUT_MS)
+      return Array.isArray(result?.models) ? result.models : []
+    } catch (error) {
+      const e = error as RpcError
+      if (e.code === -32601) throw new SettingsError(501, 'agent_outdated', 'this agent image cannot list models yet; update circle-agent')
+      throw new SettingsError(e.code === -32602 ? 400 : 502, e.code === -32602 ? 'invalid' : 'discovery_failed', e.message)
     }
   }
 

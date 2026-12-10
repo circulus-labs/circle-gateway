@@ -52,7 +52,7 @@ docker compose -f compose.e2e.yaml logs agent | grep -E -A1 'fingerprint|Pair on
 
 ### 4. 填模型的 key
 
-在桌面端 **设置 → 模型** 里选模型、填 API key，然后就可以聊天了。key 只存在 agent 容器里，只能写入不能读出。
+在桌面端 **设置 → 模型** 里添加模型提供商、填 API key，再在输入框旁边选模型和推理强度，然后就可以聊天了。key 只存在 agent 容器里，只能写入不能读出。
 
 ### 日常
 

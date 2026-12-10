@@ -54,8 +54,10 @@ import {
   parsePaperDocumentInput,
   parsePaperInput,
   parseReminderInput,
+  parseModelDiscoveryRequest,
   parseSettingsPatch,
   type CredentialRequest,
+  type ModelDiscoveryResponse,
   type AgentHistoryResponse,
   type BrowserClientMessage,
   type BrowserLinkFrame,
@@ -974,7 +976,7 @@ export class Gateway {
     if (route.startsWith(`${req.method} /v1/reminders`)) return this.onReminders(req, res, route, 'user')
     if (route.startsWith(`${req.method} /v1/push`)) return this.onPush(req, res, route, deviceId)
     if (route.startsWith(`${req.method} /v1/feeds`)) return this.onFeeds(req, res, url, route)
-    if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models') return this.onSettings(req, res, route, deviceId)
+    if (route.startsWith(`${req.method} /v1/settings`) || route === 'GET /v1/models' || route === 'POST /v1/models/discover') return this.onSettings(req, res, route, deviceId)
     if (route === 'GET /v1/papers') {
       const body: PapersResponse = { papers: this.store.listPapers(), documents: this.store.listPaperDocuments() }
       return json(res, 200, body)
@@ -1113,6 +1115,20 @@ export class Gateway {
     try {
       if (route === 'GET /v1/settings') return json(res, 200, await this.settingsResponse())
       if (route === 'GET /v1/models') return json(res, 200, this.settings.models(await this.conversation.agentCatalog()))
+      if (route === 'POST /v1/models/discover') {
+        let body: unknown
+        try {
+          body = JSON.parse(await readBody(req))
+        } catch {
+          return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+        }
+        const request = parseModelDiscoveryRequest(body)
+        if ('error' in request) return json(res, 400, { error: 'invalid', message: request.error })
+        const target = this.settings.discoveryTarget(request, await this.conversation.agentCatalog())
+        if ('models' in target) return json(res, 200, target satisfies ModelDiscoveryResponse)
+        const models = await this.conversation.discoverModels({ ...target, ...(request.key ? { key: request.key } : {}) })
+        return json(res, 200, { models } satisfies ModelDiscoveryResponse)
+      }
       if (route === 'PATCH /v1/settings') {
         let body: unknown
         try {
