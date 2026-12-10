@@ -19,6 +19,7 @@ import {
   type CredentialCard,
   type ClientMessage,
   type CompactTrigger,
+  type TokenUsage,
   type ConversationEvent,
   type ErrorCode,
   type CredentialStatus,
@@ -46,6 +47,7 @@ import {
   subagentResult,
   taskPrompt,
   translateSessionEvent,
+  addUsage,
   type PendingTool,
   type PromptAttachment,
 } from './translate.js'
@@ -113,6 +115,8 @@ export class Conversation {
   /** Bumped whenever a new (re)initialization starts; stale ones stop early. */
   private readyGeneration = 0
   private readonly pendingTools = new Map<string, PendingTool>()
+  /** Token usage so far, by dsh session: the conversation's current turn, each subagent's run. */
+  private readonly usage = new Map<string, TokenUsage>()
   /** Descriptions of delegation calls (`subagent`) whose child has not started yet, oldest first. */
   private readonly delegations: Array<string | undefined> = []
   /** Subagents started from the main session that are still running, by child session id. */
@@ -257,9 +261,13 @@ export class Conversation {
   /** The runtime process is gone: end its turn for clients and close the questions it asked. */
   private forgetRuntime(): void {
     // dsh writes no turn/end for a turn cut short by its process exiting.
-    if (this.activity === 'running') this.record({ kind: 'turn_end', outcome: 'aborted' })
+    if (this.activity === 'running') {
+      const usage = this.usage.get(this.options.sessionId)
+      this.record({ kind: 'turn_end', outcome: 'aborted', ...(usage ? { usage } : {}) })
+    }
     this.activity = 'idle'
     this.pendingTools.clear()
+    this.usage.clear()
     // Subagents live in the runtime process: they are gone with it.
     for (const task of this.background.values()) this.record({ kind: 'subagent_finished', id: task.id, ...(task.description ? { description: task.description } : {}), outcome: 'aborted' })
     this.background.clear()
@@ -343,6 +351,10 @@ export class Conversation {
       case 'session.event': {
         // A subagent's own session: not shown, but its tool calls are remembered so an approval
         // card it asks for can show the call.
+        if (params?.event?.type === 'assistant/message' && typeof params.sessionId === 'string') {
+          const total = addUsage(this.usage.get(params.sessionId), params.event.data?.usage)
+          if (total) this.usage.set(params.sessionId, total)
+        }
         if (params?.sessionId !== this.options.sessionId) return void translateSessionEvent(params?.event, this.pendingTools)
         const event = params.event
         if (event?.type === 'tool/call' && SUBAGENT_TOOLS.has(String(event.data?.name))) this.delegations.push(delegationDescription(event.data?.arguments))
@@ -360,6 +372,12 @@ export class Conversation {
           this.broadcastStatus()
         }
         for (const translated of translateSessionEvent(event, this.pendingTools)) {
+          if (translated.kind === 'turn_end') {
+            const usage = this.usage.get(this.options.sessionId)
+            this.usage.delete(this.options.sessionId)
+            this.record(usage ? { ...translated, usage } : translated)
+            continue
+          }
           if (translated.kind !== 'compacted') {
             this.record(translated)
             continue
@@ -383,7 +401,9 @@ export class Conversation {
         if (params?.parentSessionId !== this.options.sessionId || typeof params.childSessionId !== 'string') return
         const task = this.background.get(params.childSessionId)
         this.background.delete(params.childSessionId)
-        this.record({ kind: 'subagent_finished', id: params.childSessionId, ...(task?.description ? { description: task.description } : {}), ...subagentResult(params) })
+        const usage = this.usage.get(params.childSessionId)
+        this.usage.delete(params.childSessionId)
+        this.record({ kind: 'subagent_finished', id: params.childSessionId, ...(task?.description ? { description: task.description } : {}), ...subagentResult(params), ...(usage ? { usage } : {}) })
         this.broadcastStatus()
         return
       }

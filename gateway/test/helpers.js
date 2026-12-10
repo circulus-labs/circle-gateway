@@ -182,7 +182,9 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
   const send = frame => ws.send(JSON.stringify({ jsonrpc: '2.0', ...frame }))
   const notify = (method, params) => send({ method, params })
   const event = (type, data) => notify('session.event', { sessionId: 'main', event: { type, seq: 0, time: Date.now(), data } })
-  const say = text => event('assistant/message', { turn: 1, step: 1, message: { id: 'm', role: 'assistant', content: [{ type: 'text', text }] }, stream: [] })
+  // Each call: 1000 prompt tokens, 900 of them read from cache, 20 written.
+  const usage = { inputTokens: 100, outputTokens: 20, cacheReadTokens: 900, cacheWriteTokens: 0, totalTokens: 1020 }
+  const say = text => event('assistant/message', { turn: 1, step: 1, message: { id: 'm', role: 'assistant', content: [{ type: 'text', text }] }, stream: [], usage })
 
   const ask = (method, params, id = `${method}-${nextReq++}`) => {
     send({ id, method, params })
@@ -253,6 +255,7 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
           notify('session.status', { sessionId: 'main', status: 'idle' })
           // The child's own tool call: not shown, but remembered for its approval cards.
           notify('session.event', { sessionId: child, event: { type: 'tool/call', seq: 0, time: Date.now(), data: { turn: 1, step: 1, callId: `${child}-c`, name: 'web_fetch', arguments: '{"url":"https://weather.example"}' } } })
+          for (const prompt of [3000, 5000]) notify('session.event', { sessionId: child, event: { type: 'assistant/message', seq: 0, time: Date.now(), data: { turn: 1, step: 1, message: { id: 'cm', role: 'assistant', content: [] }, usage: { inputTokens: prompt - 2000, outputTokens: 50, cacheReadTokens: 2000 } } } })
           await new Promise(r => setTimeout(r, state.delegateMs ?? 50))
           notify('subagent.finished', { provider: 'spawn', agentId: child, parentSessionId: 'main', childSessionId: child, status: 'ok', stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Sunny, 31°C.' }] })
           notify('session.status', { sessionId: 'main', status: 'running' })

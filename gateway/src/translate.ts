@@ -1,7 +1,7 @@
 // dsh <-> Circle client protocol. Pure functions over dsh's wire shapes (see
 // @deepseek-ai/dsh-sdk-protocol, dsh-session's SessionEventMap, dsh-user-questions), so
 // that when dsh changes, this is the file to update.
-import { SUBAGENT_SUMMARY_LIMIT, TOOL_OUTPUT_LIMIT, type ApprovalCard, type QuestionCard, type MailAlert, type MailItemKind, type QuestionItem, type Reminder } from '@circle/protocol'
+import { SUBAGENT_SUMMARY_LIMIT, TOOL_OUTPUT_LIMIT, type TokenUsage, type ApprovalCard, type QuestionCard, type MailAlert, type MailItemKind, type QuestionItem, type Reminder } from '@circle/protocol'
 import type { NewEvent } from './store.js'
 
 /** dsh content block, reduced to what the gateway reads. */
@@ -15,6 +15,20 @@ const textOf = (blocks: readonly Block[] | undefined, type: 'text' | 'reasoning'
     .filter(b => b?.type === type && typeof b.text === 'string')
     .map(b => b.text)
     .join('')
+
+/**
+ * Adds one model call's usage (dsh's `assistant/message` `usage`: `inputTokens` is the part of the
+ * prompt not read from cache, `cacheReadTokens` / `cacheWriteTokens` the rest) to a running total.
+ * Returns the total, or `undefined` when the event carries no usage and there was none before.
+ */
+export function addUsage(total: TokenUsage | undefined, usage: any): TokenUsage | undefined {
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0)
+  if (!usage || typeof usage !== 'object') return total
+  const cached = n(usage.cacheReadTokens)
+  const prompt = n(usage.inputTokens) + cached + n(usage.cacheWriteTokens)
+  const t = total ?? { calls: 0, input: 0, cached: 0, output: 0, context: 0 }
+  return { calls: t.calls + 1, input: t.input + prompt, cached: t.cached + cached, output: t.output + n(usage.outputTokens), context: prompt || t.context }
+}
 
 /** A tool call between `tool/call` and `tool/result`. */
 export interface PendingTool {

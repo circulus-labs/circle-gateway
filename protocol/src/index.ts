@@ -61,6 +61,20 @@ export interface AgentStatus {
 }
 
 /** Who asked for a compaction: the user's /compact, the gateway after the user was away, or the agent as the context filled. */
+/**
+ * Tokens a run of model calls used, as the provider reported them. `input` counts every prompt
+ * token sent, `cached` the part of it the provider served from its prompt cache (so the cache
+ * rate is cached / input), `output` what the model wrote, reasoning included. `context` is the
+ * last call's prompt: how full the context is now.
+ */
+export interface TokenUsage {
+  calls: number
+  input: number
+  cached: number
+  output: number
+  context: number
+}
+
 export type CompactTrigger = 'idle' | 'auto' | 'manual'
 
 /** A subagent the agent started from the main conversation; see `subagent_started`. */
@@ -233,6 +247,8 @@ export type ConversationEvent = EventBase &
         outcome: 'completed' | 'aborted' | 'error' | 'max-tokens' | 'other'
         /** For `error`: the provider failure code and message. */
         error?: { code: string; message: string }
+        /** What this turn's model calls used (the conversation's own, not its subagents'). */
+        usage?: TokenUsage
       }
     | { kind: 'card'; card: Card }
     | { kind: 'card_closed'; cardId: string; reason: CardCloseReason; response?: CardResponse; deviceId?: string }
@@ -261,6 +277,8 @@ export type ConversationEvent = EventBase &
         description?: string
         outcome: 'completed' | 'error' | 'aborted' | 'other'
         summary?: string
+        /** What the subagent's model calls used, all of its turns together. */
+        usage?: TokenUsage
       }
     /**
      * The conversation was compacted: older history was summarised to make room (the agent keeps
