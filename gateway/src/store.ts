@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS events (
   kind TEXT NOT NULL,
   data TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_kind ON events (kind, seq);
 CREATE TABLE IF NOT EXISTS cards (
   id TEXT PRIMARY KEY,
   rpc_id TEXT NOT NULL,
@@ -357,6 +358,12 @@ export class Store {
       .prepare('SELECT seq, time, kind, data FROM (SELECT seq, time, kind, data FROM events WHERE kind = ? AND time >= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq')
       .all(kind, time, limit) as unknown as EventRow[]
     return rows.map(toEvent)
+  }
+
+  /** The newest event of one kind, if any. */
+  lastEventOfKind(kind: string): ConversationEvent | undefined {
+    const row = this.db.prepare('SELECT seq, time, kind, data FROM events WHERE kind = ? ORDER BY seq DESC LIMIT 1').get(kind) as unknown as EventRow | undefined
+    return row ? toEvent(row) : undefined
   }
 
   /** The last `count` events, oldest first. */

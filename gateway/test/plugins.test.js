@@ -20,6 +20,7 @@ test('plugins: listed with defaults that keep the old behaviour', async () => {
         ['papers', true],
         ['reminders', true],
         ['feeds', true],
+        ['recap', true],
       ],
     )
     for (const plugin of plugins) {

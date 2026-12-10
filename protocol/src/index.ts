@@ -52,7 +52,30 @@ export interface AgentStatus {
    * conversation is free while they run, and each one reports back when it ends.
    */
   background?: BackgroundTask[]
+  /**
+   * The conversation is being compacted (older history summarised), since `since`; `trigger` as in
+   * the `compacted` event that follows. Absent when not compacting. Clients show a one-line
+   * "compacting" row while it lasts.
+   */
+  compacting?: { since: number; trigger: CompactTrigger }
 }
+
+/** Who asked for a compaction: the user's /compact, the gateway after the user was away, or the agent as the context filled. */
+/**
+ * Tokens a run of model calls used, as the provider reported them. `input` counts every prompt
+ * token sent, `cached` the part of it the provider served from its prompt cache (so the cache
+ * rate is cached / input), `output` what the model wrote, reasoning included. `context` is the
+ * last call's prompt: how full the context is now.
+ */
+export interface TokenUsage {
+  calls: number
+  input: number
+  cached: number
+  output: number
+  context: number
+}
+
+export type CompactTrigger = 'idle' | 'auto' | 'manual'
 
 /** A subagent the agent started from the main conversation; see `subagent_started`. */
 export interface BackgroundTask {
@@ -224,6 +247,8 @@ export type ConversationEvent = EventBase &
         outcome: 'completed' | 'aborted' | 'error' | 'max-tokens' | 'other'
         /** For `error`: the provider failure code and message. */
         error?: { code: string; message: string }
+        /** What this turn's model calls used (the conversation's own, not its subagents'). */
+        usage?: TokenUsage
       }
     | { kind: 'card'; card: Card }
     | { kind: 'card_closed'; cardId: string; reason: CardCloseReason; response?: CardResponse; deviceId?: string }
@@ -252,7 +277,23 @@ export type ConversationEvent = EventBase &
         description?: string
         outcome: 'completed' | 'error' | 'aborted' | 'other'
         summary?: string
+        /** What the subagent's model calls used, all of its turns together. */
+        usage?: TokenUsage
       }
+    /**
+     * The conversation was compacted: older history was summarised to make room (the agent keeps
+     * the summary and the recent tail). `idle`: the gateway asked for it after the user had been
+     * away for `ModelSettings.idleCompactHours`; `manual`: the user's /compact
+     * (`POST /v1/conversation/compact`); `auto`: the agent did it on its own as the context
+     * filled up. `tokens`: how much history was folded into the summary. Clients show a quiet
+     * one-line note here.
+     */
+    | { kind: 'compacted'; trigger: CompactTrigger; items?: number; tokens?: number }
+    /**
+     * A recap the 回顾 plugin wrote while the user was away: a read-only look over their connected
+     * accounts (recent GitHub work, Notion notes, mail…) with what needs attention. Markdown.
+     */
+    | { kind: 'recap'; title: string; text: string; sources?: string[] }
     | {
         kind: 'notice'
         level: 'info' | 'warning'
@@ -273,7 +314,7 @@ export const SUBAGENT_SUMMARY_LIMIT = 600
  * - delivery_failed: the agent refused a user message (`clientId`, `reason`)
  * - model_rejected: the agent could not use a newly chosen model and is back on the previous one (`model`, `reason`)
  */
-export type NoticeCode = 'backlog_dropped' | 'delivery_failed' | 'model_rejected'
+export type NoticeCode = 'backlog_dropped' | 'delivery_failed' | 'model_rejected' | 'compact_failed'
 
 // ---------------------------------------------------------------------------
 // Client -> gateway
@@ -388,7 +429,7 @@ export interface InfoResponse {
  * - push: Web Push (GET /v1/push, PUT/DELETE /v1/push/subscription, POST /v1/push/test): due
  *   reminders and mail alerts reach a browser as system notifications with no Circle page open
  */
-export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds' | 'push'
+export type Feature = 'reminders' | 'settings' | 'papers' | 'plugins' | 'secrets' | 'browser' | 'browser-input' | 'browser-link' | 'e2e-pairing' | 'tasks' | 'feeds' | 'push' | 'extensions'
 
 // ---- Web Push (feature "push")
 
@@ -418,7 +459,7 @@ export interface PushSubscriptionInput {
  * Short on purpose: a title and one line, never a mail's body.
  */
 export interface PushPayload {
-  kind: 'reminder' | 'mail' | 'test'
+  kind: 'reminder' | 'mail' | 'recap' | 'test'
   title: string
   body: string
   /** Notifications with the same tag replace each other (`reminder:<id>`, `mail:<messageId>`). */
@@ -478,11 +519,20 @@ export interface ConnectorInfo {
   id: string
   name: string
   description: string
-  provider: 'google'
+  provider: ConnectorProvider
   /**
-   * False when the server has no OAuth app for this provider, so it cannot be connected. Circle has
-   * no shared Google app: each user creates their own in Google Cloud and imports it
-   * (PUT /v1/connectors/:id/oauth-client).
+   * How the user connects it. `oauth`: through the provider's consent page, with an OAuth app the
+   * user created and imported (Google). `token`: the user creates a personal access token at the
+   * provider (GitHub, Notion, Hugging Face) and pastes it (PUT /v1/connectors/:id/token). Circle
+   * has no apps of its own at any provider: the user makes whatever the provider needs.
+   */
+  auth: 'oauth' | 'token'
+  /** For `token` connectors: where and how to make a token. */
+  tokenHelp?: ConnectorTokenHelp
+  /**
+   * False when it cannot be connected yet: an `oauth` connector without an OAuth app for its
+   * provider (each user creates their own in Google Cloud and imports it with
+   * PUT /v1/connectors/:id/oauth-client). `token` connectors are always available.
    */
   available: boolean
   /** The provider's OAuth app this server uses, when it has one. */
@@ -586,6 +636,27 @@ export interface OAuthClientInfo {
   /** `imported`: the user's own app, sent from a client, removable. `server`: set by the server's operator. */
   source: 'imported' | 'server'
 }
+export type ConnectorProvider = 'google' | 'github' | 'notion' | 'huggingface'
+
+/** How to make a personal token for a `token` connector, shown next to the paste box. */
+export interface ConnectorTokenHelp {
+  /** The provider's page where tokens are made. */
+  url: string
+  /** Short steps, in the user's language. */
+  steps: string[]
+  /** What a token looks like, e.g. `github_pat_…`. */
+  placeholder?: string
+}
+
+/**
+ * PUT /v1/connectors/:id/token (auth), for `token` connectors: the server checks the token with
+ * the provider (to learn the account), then keeps it sealed like a refresh token. Answers the
+ * updated ConnectorInfo. DELETE /v1/connectors/:id forgets it.
+ */
+export interface ConnectorTokenRequest {
+  token: string
+}
+
 export interface ConnectorsResponse {
   connectors: ConnectorInfo[]
 }
@@ -673,6 +744,64 @@ export interface PluginsResponse {
 export interface PluginEnabledRequest {
   enabled: boolean
 }
+/**
+ * A plugin or connector the user installed (Settings → 插件 / 连接器 → +): a dsh plugin package from
+ * npm, a GitHub repository or a folder on the agent's computer. The agent keeps the files and the
+ * list (agent-host); the gateway relays. Installed packages run with the agent's full trust, like
+ * the built-in plugins, so only install code you trust. They load when the agent (re)starts.
+ */
+export interface ExtensionInfo {
+  /** Derived from the package name, e.g. `circle-linear`. */
+  id: string
+  kind: ExtensionKind
+  source: ExtensionSource
+  /** What the user typed: an npm spec, `owner/repo[#ref]`, or an absolute path. */
+  spec: string
+  packageName: string
+  version?: string
+  /** From the package (`circle.name`, else its name). */
+  name: string
+  description?: string
+  enabled: boolean
+  installedAt: number
+  /** Why it did not load last time, when it did not. */
+  error?: string
+}
+export type ExtensionKind = 'plugin' | 'connector'
+export type ExtensionSource = 'npm' | 'github' | 'local'
+export const EXTENSION_SOURCES: readonly ExtensionSource[] = ['npm', 'github', 'local']
+export const EXTENSION_KINDS: readonly ExtensionKind[] = ['plugin', 'connector']
+
+/** GET /v1/extensions (auth), feature `extensions`. `agent.connected` false: the list is unknown. */
+export interface ExtensionsResponse {
+  extensions: ExtensionInfo[]
+  agent: { connected: boolean; supported: boolean }
+}
+/** POST /v1/extensions (auth): install one; answers its ExtensionInfo (201). The agent restarts once idle. */
+export interface ExtensionInstallRequest {
+  kind: ExtensionKind
+  source: ExtensionSource
+  spec: string
+}
+/** PUT /v1/extensions/:id (auth): turn it on or off (applies at the next restart, which follows); DELETE removes it. */
+export interface ExtensionPatch {
+  enabled: boolean
+}
+
+/** Checks an install request; answers it normalized or an error for the user. */
+export function parseExtensionInstall(value: unknown): ExtensionInstallRequest | { error: string } {
+  if (!isObject(value)) return { error: 'send a JSON object' }
+  if (!EXTENSION_KINDS.includes(value.kind as ExtensionKind)) return { error: 'kind 只能是 plugin 或 connector' }
+  if (!EXTENSION_SOURCES.includes(value.source as ExtensionSource)) return { error: 'source 只能是 npm、github 或 local' }
+  const spec = typeof value.spec === 'string' ? value.spec.trim() : ''
+  if (!spec || spec.length > 300 || /[\u0000-\u001f]/.test(spec)) return { error: '请填写要安装的包' }
+  const source = value.source as ExtensionSource
+  if (source === 'npm' && !/^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(@[\w.^~<>=*|-]+)?$/i.test(spec)) return { error: 'npm 包名的格式是 name、@scope/name 或 name@版本' }
+  if (source === 'github' && !/^(https:\/\/github\.com\/)?[\w.-]+\/[\w.-]+?(\.git)?(#[\w./-]+)?$/.test(spec)) return { error: 'GitHub 仓库的格式是 owner/repo，可以加 #分支或标签' }
+  if (source === 'local' && !(spec.startsWith('/') || spec.startsWith('~/'))) return { error: '本地文件夹要写绝对路径（agent 所在电脑上的），如 /Users/me/my-plugin' }
+  return { kind: value.kind as ExtensionKind, source, spec }
+}
+
 /** One plugin as the agent sees it (`GET /v1/agent/plugins`): its switch and each tool's policy. */
 export interface AgentPlugin {
   id: string
@@ -748,7 +877,72 @@ export interface ModelSettings {
    * with a smaller window compacts before it fills up anyway.
    */
   compactAt?: CompactAtTokens
+  /**
+   * Compact the conversation once the user has been away this many hours (one of
+   * IDLE_COMPACT_HOURS), so the next message starts from a short context. Absent: 4. 0: never.
+   */
+  idleCompactHours?: IdleCompactHours
+  /**
+   * `provider/model` that writes compaction summaries. Absent: the conversation's own model (the
+   * default, and usually right: it reuses the model's warm cache).
+   */
+  compactModel?: string
+  /** What fills the model's context, by module (Settings → 上下文). Absent: the defaults. */
+  context?: ContextSettings
 }
+
+/**
+ * The model's context, by module. The agent applies it at startup (circle-agent
+ * bundle/lib/context.js), so a change restarts the runtime once it is idle.
+ */
+export interface ContextSettings {
+  /** Replaces Circle's persona section. Absent or empty: the default persona. */
+  persona?: string
+  /** The user's standing instructions, a prompt section of their own. */
+  instructions?: string
+  /** Prompt sections by name (as GET /v1/context reports them); false switches one off. */
+  sections?: Record<string, boolean>
+  /** Tools hidden from the agent. */
+  tools?: { disabled?: string[] }
+  /**
+   * Tool outputs leave the context once used, replaced by a one-line placeholder: earlier turns'
+   * always; inside a turn, the older ones once the turn holds more than `turnBudgetTokens` (0: never
+   * inside a turn). Absent: on, 50000.
+   */
+  toolResults?: { enabled?: boolean; turnBudgetTokens?: number }
+  /** Subagents without the user profile, the Gmail guide and the tools that act for the user. Absent: on. */
+  subagents?: { slim?: boolean }
+}
+export const CONTEXT_TEXT_LIMIT = 8000
+export const MEMORY_TEXT_LIMIT = 20_000
+
+/** GET /v1/context (auth): where the tokens of the last request went, and the settings that shape it. */
+export interface ContextReport {
+  /** False while the agent has not answered a request since it started (nothing measured yet). */
+  measured: boolean
+  at?: string
+  sections: { name: string; tokens: number; enabled: boolean }[]
+  tools: { name: string; tokens: number }[]
+  hiddenTools: string[]
+  lastRequest?: { promptTokens: number; cachedTokens: number; outputTokens: number }
+  /** Characters of tool output still in the context (not yet replaced by placeholders). */
+  toolOutputChars?: number
+  settings: ContextSettings
+}
+
+/** POST /v1/conversation/compact (auth): compact now (the composer's /compact); 409 while the agent works. */
+export interface CompactResponse {
+  text: string
+}
+
+/** GET/PUT /v1/context/memory (auth): USER.md, the user's profile the agent keeps. */
+export interface MemoryDocument {
+  text: string
+}
+
+export const IDLE_COMPACT_HOURS = [0, 1, 2, 4, 8, 12, 24] as const
+export type IdleCompactHours = (typeof IDLE_COMPACT_HOURS)[number]
+export const IDLE_COMPACT_DEFAULT_HOURS: IdleCompactHours = 4
 
 /** The points the user can pick for compacting the conversation. */
 export const COMPACT_AT_TOKENS = [300_000, 400_000, 500_000, 1_000_000] as const
@@ -784,6 +978,12 @@ export interface SettingsPatch {
   providers?: Record<string, CustomProvider | null>
   /** null: back to the agent's default. */
   compactAt?: CompactAtTokens | null
+  /** null: back to the default (4 hours). */
+  idleCompactHours?: IdleCompactHours | null
+  /** null: summaries by the conversation's own model. */
+  compactModel?: string | null
+  /** Replaces the whole context settings; null: the defaults. */
+  context?: ContextSettings | null
 }
 
 /** PUT /v1/settings/credentials/:name (auth). DELETE removes it. Both answer a CredentialStatus. */
@@ -869,6 +1069,22 @@ export function parseSettingsPatch(value: unknown): SettingsPatch | { error: str
   if (value.compactAt !== undefined) {
     if (value.compactAt !== null && !COMPACT_AT_TOKENS.includes(value.compactAt as CompactAtTokens)) return { error: `compactAt must be one of ${COMPACT_AT_TOKENS.join(', ')}, or null` }
     patch.compactAt = value.compactAt as CompactAtTokens | null
+  }
+  if (value.idleCompactHours !== undefined) {
+    if (value.idleCompactHours !== null && !IDLE_COMPACT_HOURS.includes(value.idleCompactHours as IdleCompactHours)) return { error: `idleCompactHours must be one of ${IDLE_COMPACT_HOURS.join(', ')}, or null` }
+    patch.idleCompactHours = value.idleCompactHours as IdleCompactHours | null
+  }
+  if (value.compactModel !== undefined) {
+    if (value.compactModel !== null && (typeof value.compactModel !== 'string' || !value.compactModel.includes('/') || value.compactModel.length > 200)) return { error: 'compactModel must be "provider/model", or null' }
+    patch.compactModel = value.compactModel === null ? null : (value.compactModel as string).trim()
+  }
+  if (value.context !== undefined) {
+    if (value.context === null) patch.context = null
+    else {
+      const parsed = parseContextSettings(value.context)
+      if ('error' in parsed) return parsed
+      patch.context = parsed.context
+    }
   }
   if (value.providers !== undefined) {
     if (!isObject(value.providers)) return { error: 'providers must be an object' }
@@ -1230,6 +1446,27 @@ export interface AgentFeedState extends FeedState {
   model: { provider: string; model: string; reasoning?: string }
 }
 
+/**
+ * GET /v1/agent/activity (agent credential): when the user last did something (sent a message),
+ * for background work that waits until they are away (the 回顾 recap), with the model they chose.
+ */
+export interface AgentActivity {
+  lastUserAt?: number
+  lastRecapAt?: number
+  model?: { provider: string; model: string; reasoning?: ReasoningEffort }
+  timeZone?: string
+}
+
+/** POST /v1/agent/recap (agent credential): post a recap to the conversation (a `recap` event). */
+export interface AgentRecapInput {
+  title: string
+  /** Markdown, up to RECAP_TEXT_LIMIT characters. */
+  text: string
+  /** What it looked at, e.g. `GitHub`, `Notion`. */
+  sources?: string[]
+}
+export const RECAP_TEXT_LIMIT = 8000
+
 /** GET /v1/agent/history?since=<seq>&limit=<n>: the conversation's words, for the profile (USER.md). */
 export interface AgentHistoryResponse {
   messages: Array<{ seq: number; time: number; role: 'user' | 'assistant'; text: string }>
@@ -1496,3 +1733,34 @@ export type BrowserHandoffOutcome =
   | { status: 'cancelled' } // the user skipped it
   | { status: 'aborted' } // the agent stopped waiting, or the runtime restarted
 
+
+/** Validates ContextSettings from a device. */
+export function parseContextSettings(value: unknown): { context: ContextSettings } | { error: string } {
+  if (!isObject(value)) return { error: 'context must be an object' }
+  const out: ContextSettings = {}
+  for (const key of ['persona', 'instructions'] as const) {
+    const v = value[key]
+    if (v === undefined || v === null) continue
+    if (typeof v !== 'string' || v.length > CONTEXT_TEXT_LIMIT) return { error: `context.${key} must be text up to ${CONTEXT_TEXT_LIMIT} characters` }
+    if (v.trim()) out[key] = v
+  }
+  if (value.sections !== undefined) {
+    if (!isObject(value.sections) || Object.values(value.sections).some(v => typeof v !== 'boolean') || Object.keys(value.sections).length > 200) return { error: 'context.sections must map section names to true or false' }
+    out.sections = value.sections as Record<string, boolean>
+  }
+  if (value.tools !== undefined) {
+    const disabled = isObject(value.tools) ? value.tools.disabled : undefined
+    if (!isObject(value.tools) || (disabled !== undefined && (!Array.isArray(disabled) || disabled.length > 200 || disabled.some(n => typeof n !== 'string' || !/^[A-Za-z0-9_.-]{1,80}$/.test(n))))) return { error: 'context.tools.disabled must be a list of tool names' }
+    if (disabled) out.tools = { disabled: disabled as string[] }
+  }
+  if (value.toolResults !== undefined) {
+    const t = value.toolResults
+    if (!isObject(t) || (t.enabled !== undefined && typeof t.enabled !== 'boolean') || (t.turnBudgetTokens !== undefined && (!Number.isInteger(t.turnBudgetTokens) || (t.turnBudgetTokens as number) < 0 || (t.turnBudgetTokens as number) > 1_000_000))) return { error: 'context.toolResults must be { enabled?: boolean, turnBudgetTokens?: 0-1000000 }' }
+    out.toolResults = { ...(t.enabled !== undefined ? { enabled: t.enabled as boolean } : {}), ...(t.turnBudgetTokens !== undefined ? { turnBudgetTokens: t.turnBudgetTokens as number } : {}) }
+  }
+  if (value.subagents !== undefined) {
+    if (!isObject(value.subagents) || (value.subagents.slim !== undefined && typeof value.subagents.slim !== 'boolean')) return { error: 'context.subagents must be { slim?: boolean }' }
+    if (value.subagents.slim !== undefined) out.subagents = { slim: value.subagents.slim as boolean }
+  }
+  return { context: out }
+}

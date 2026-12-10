@@ -13,6 +13,8 @@ import {
   MAIL_WATCH_MAX_MINUTES,
   MAIL_WATCH_MIN_MINUTES,
   type ConnectorInfo,
+  type ConnectorProvider,
+  type ConnectorTokenHelp,
   type ConnectorTool,
   type MailAlert,
   type MailItem,
@@ -57,17 +59,49 @@ interface CatalogEntry {
   id: string
   name: string
   description: string
-  provider: 'google'
-  /** Scopes a new grant asks for; a stored grant missing any of them is `outdated`. */
+  provider: ConnectorProvider
+  /** `oauth`: Google's consent flow with the user's own OAuth app. `token`: a personal token the user pastes. */
+  auth: 'oauth' | 'token'
+  tokenHelp?: ConnectorTokenHelp
+  /** Scopes a new grant asks for; a stored grant missing any of them is `outdated`. Token connectors have none. */
   scopes: string[]
   tools: CatalogTool[]
   /** The agent can watch it for new mail on its own (MailWatch). */
   watch?: boolean
-  /** Finds the account a fresh grant acts as (shown to the user, given to the agent). */
-  account(accessToken: string, http: Http): Promise<string>
+  /** Finds the account a fresh grant or token acts as (shown to the user, given to the agent). */
+  account(accessToken: string, http: Http, api: ProviderApis): Promise<string>
 }
 
 type Http = (url: string, init?: RequestInit) => Promise<Response>
+
+/** API origins of the token providers (tests point them at a fake). */
+export interface ProviderApis {
+  github: string
+  notion: string
+  huggingface: string
+}
+export const PROVIDER_APIS: ProviderApis = {
+  github: 'https://api.github.com',
+  notion: 'https://api.notion.com',
+  huggingface: 'https://huggingface.co',
+}
+/** Notion's API needs a version header; the plugin uses the same one. */
+export const NOTION_VERSION = '2022-06-28'
+
+/** Asks a token provider who the token belongs to; a refused token is the user's to fix. */
+async function whoAmI(http: Http, url: string, headers: Record<string, string>, provider: string, pick: (body: any) => unknown): Promise<string> {
+  let res: Response
+  try {
+    res = await http(url, { headers, signal: AbortSignal.timeout(15_000) })
+  } catch (error) {
+    throw new ConnectorError('upstream', `连不上 ${provider}：${(error as Error).message}`)
+  }
+  const body = (await res.json().catch(() => ({}))) as any
+  if (res.status === 401 || res.status === 403) throw new ConnectorError('invalid', `${provider} 不认这个 token（HTTP ${res.status}）。检查有没有复制完整、是否已过期或被撤销。`)
+  const account = pick(body)
+  if (!res.ok || typeof account !== 'string' || !account) throw new ConnectorError('upstream', `${provider}：${body?.message ?? body?.error ?? `HTTP ${res.status}`}`)
+  return account
+}
 
 export const CATALOG: readonly CatalogEntry[] = [
   {
@@ -75,6 +109,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     name: 'Gmail',
     description: '搜索、阅读和整理你的邮件，帮你写草稿和回信',
     provider: 'google',
+    auth: 'oauth',
     // gmail.modify covers reading, drafts, sending, labels and trash (not permanent deletion).
     scopes: ['https://www.googleapis.com/auth/gmail.modify'],
     watch: true,
@@ -93,7 +128,91 @@ export const CATALOG: readonly CatalogEntry[] = [
       return body.emailAddress
     },
   },
+  {
+    id: 'github',
+    name: 'GitHub',
+    description: '看你最近的提交、PR、issue 和通知，读仓库里的代码，查依赖的安全提醒；经你同意可以开 issue、写评论',
+    provider: 'github',
+    auth: 'token',
+    tokenHelp: {
+      url: 'https://github.com/settings/personal-access-tokens/new',
+      steps: [
+        '在 GitHub 打开 Settings → Developer settings → Personal access tokens，新建一个 token（fine-grained 或 classic 都行）',
+        '选要让 Circle 看的仓库；权限给 Contents、Issues、Pull requests、Metadata 的读取，想让 Circle 开 issue、写评论再给 Issues 的写入；要看安全提醒加 Dependabot alerts 的读取',
+        '想让 Circle 看你的通知，用 classic token 并勾选 notifications、repo',
+        '复制生成的 token，粘贴到这里',
+      ],
+      placeholder: 'github_pat_… 或 ghp_…',
+    },
+    scopes: [],
+    tools: [
+      { name: 'github_activity', title: '最近动态', description: '你最近的推送、PR、issue 和评论', access: 'read', defaultPolicy: 'allow' },
+      { name: 'github_notifications', title: '查看通知', description: '未读的 GitHub 通知：被提到、请你审查、CI 失败等', access: 'read', defaultPolicy: 'allow' },
+      { name: 'github_search', title: '搜索', description: '搜仓库、issue 和 PR、代码', access: 'read', defaultPolicy: 'allow' },
+      { name: 'github_repo', title: '查看仓库', description: '仓库概况、最近的提交和 CI 状态', access: 'read', defaultPolicy: 'allow' },
+      { name: 'github_read_file', title: '读文件', description: '读仓库里的文件或列出目录', access: 'read', defaultPolicy: 'allow' },
+      { name: 'github_issues', title: '查看 issue 和 PR', description: '列出仓库的、或和你有关的 issue 和 PR，打开一条看讨论', access: 'read', defaultPolicy: 'allow' },
+      { name: 'github_security_alerts', title: '安全提醒', description: '仓库里 Dependabot 和代码扫描发现的漏洞', access: 'read', defaultPolicy: 'allow' },
+      { name: 'github_create_issue', title: '开 issue', description: '用你的账号在仓库里开一个 issue', access: 'write', defaultPolicy: 'ask' },
+      { name: 'github_comment', title: '写评论', description: '用你的账号在 issue 或 PR 下评论', access: 'write', defaultPolicy: 'ask' },
+    ],
+    account: (token, http, api) =>
+      whoAmI(http, `${api.github}/user`, { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'user-agent': 'Circle', 'x-github-api-version': '2022-11-28' }, 'GitHub', body => body?.login),
+  },
+  {
+    id: 'notion',
+    name: 'Notion',
+    description: '搜索和阅读你的 Notion 页面和数据库；经你同意可以新建页面、追加或修改内容',
+    provider: 'notion',
+    auth: 'token',
+    tokenHelp: {
+      url: 'https://www.notion.so/profile/integrations',
+      steps: [
+        '在 Notion 打开 设置 → 集成（Integrations），新建一个「内部集成」（Internal integration），名字随意，比如 Circle',
+        '能力里勾选「读取内容」；想让 Circle 帮你记笔记，再勾选「插入内容」和「更新内容」',
+        '在「访问权限」里选要让 Circle 看的页面（或在页面右上角 ··· → 连接 里加上这个集成）',
+        '复制「内部集成密钥」（Internal Integration Secret），粘贴到这里',
+      ],
+      placeholder: 'ntn_… 或 secret_…',
+    },
+    scopes: [],
+    tools: [
+      { name: 'notion_search', title: '搜索', description: '按标题找页面和数据库', access: 'read', defaultPolicy: 'allow' },
+      { name: 'notion_read_page', title: '读页面', description: '读一个页面的内容', access: 'read', defaultPolicy: 'allow' },
+      { name: 'notion_query_database', title: '查数据库', description: '列出数据库里的条目，可以筛选和排序', access: 'read', defaultPolicy: 'allow' },
+      { name: 'notion_create_page', title: '新建页面', description: '在一个页面或数据库下新建页面', access: 'write', defaultPolicy: 'ask' },
+      { name: 'notion_append', title: '追加内容', description: '在页面末尾追加内容', access: 'write', defaultPolicy: 'ask' },
+      { name: 'notion_edit_page', title: '修改页面', description: '把页面里的某段内容改成新的', access: 'write', defaultPolicy: 'ask' },
+    ],
+    account: (token, http, api) =>
+      whoAmI(http, `${api.notion}/v1/users/me`, { authorization: `Bearer ${token}`, 'notion-version': NOTION_VERSION }, 'Notion', body => body?.bot?.workspace_name ?? body?.name),
+  },
+  {
+    id: 'huggingface',
+    name: 'Hugging Face',
+    description: '搜模型、数据集和 Space，看你自己的仓库，读模型卡和文件',
+    provider: 'huggingface',
+    auth: 'token',
+    tokenHelp: {
+      url: 'https://huggingface.co/settings/tokens',
+      steps: ['在 Hugging Face 打开 Settings → Access Tokens，新建一个 token，类型选 Read', '复制 token，粘贴到这里'],
+      placeholder: 'hf_…',
+    },
+    scopes: [],
+    tools: [
+      { name: 'hf_search', title: '搜索', description: '搜模型、数据集和 Space', access: 'read', defaultPolicy: 'allow' },
+      { name: 'hf_repo', title: '查看仓库', description: '模型、数据集或 Space 的概况和文件列表', access: 'read', defaultPolicy: 'allow' },
+      { name: 'hf_read_file', title: '读文件', description: '读仓库里的文件，比如模型卡 README.md、config.json', access: 'read', defaultPolicy: 'allow' },
+      { name: 'hf_my_repos', title: '我的仓库', description: '你（和你的组织）的模型、数据集和 Space，最近更新的在前', access: 'read', defaultPolicy: 'allow' },
+    ],
+    account: (token, http, api) => whoAmI(http, `${api.huggingface}/api/whoami-v2`, { authorization: `Bearer ${token}` }, 'Hugging Face', body => body?.name),
+  },
 ]
+
+/** Longest token accepted from the paste box. */
+const TOKEN_MAX = 500
+/** How long the agent may keep a personal token in memory before asking again. */
+const PERSONAL_TOKEN_TTL_MS = 60 * 60_000
 
 export type ConnectorErrorCode = 'unknown' | 'invalid' | 'unavailable' | 'bad_state' | 'denied' | 'not_connected' | 'reauth_required' | 'upstream'
 
@@ -174,6 +293,8 @@ export interface ConnectorsOptions {
    */
   googleClientFile?: string
   endpoints?: Partial<GoogleEndpoints>
+  /** Token providers' API origins (tests). */
+  apis?: Partial<ProviderApis>
   fetch?: Http
   now?: () => number
   log?: (line: string) => void
@@ -210,6 +331,7 @@ export class Connectors {
   private imported: OAuthClient | undefined
   private readonly googleClientFile: string | undefined
   private readonly endpoints: GoogleEndpoints
+  private readonly apis: ProviderApis
   private readonly http: Http
   private readonly now: () => number
   private readonly log: (line: string) => void
@@ -224,6 +346,7 @@ export class Connectors {
     this.serverGoogle = options.google
     this.googleClientFile = options.googleClientFile
     this.endpoints = { ...GOOGLE, ...options.endpoints }
+    this.apis = { ...PROVIDER_APIS, ...options.apis }
     this.http = options.fetch ?? ((url, init) => fetch(url, init))
     this.now = options.now ?? Date.now
     this.log = options.log ?? (() => {})
@@ -253,14 +376,17 @@ export class Connectors {
 
   private info(entry: CatalogEntry): ConnectorInfo {
     const row = this.store.getConnector(entry.id)
-    const outdated = row?.status === 'connected' && entry.scopes.some(scope => !row.scopes.includes(scope))
+    const oauth = entry.auth === 'oauth'
+    const outdated = oauth && row?.status === 'connected' && entry.scopes.some(scope => !row.scopes.includes(scope))
     return {
       id: entry.id,
       name: entry.name,
       description: entry.description,
       provider: entry.provider,
-      available: this.google !== undefined,
-      ...(this.google ? { oauthClient: this.clientInfo() } : {}),
+      auth: entry.auth,
+      ...(entry.tokenHelp ? { tokenHelp: entry.tokenHelp } : {}),
+      available: oauth ? this.google !== undefined : true,
+      ...(oauth && this.google ? { oauthClient: this.clientInfo() } : {}),
       status: row ? row.status : 'disconnected',
       ...(row?.account ? { account: row.account } : {}),
       ...(row ? { connectedAt: row.connectedAt } : {}),
@@ -403,6 +529,24 @@ export class Connectors {
     return this.info(entry)
   }
 
+  /**
+   * Connects a `token` connector with a personal token the user made at the provider: asks the
+   * provider whose it is, then keeps it sealed like a refresh token. Answers the connector's info.
+   */
+  async setToken(id: string, body: unknown): Promise<ConnectorInfo> {
+    const entry = this.entry(id)
+    if (entry.auth !== 'token') throw new ConnectorError('invalid', `${entry.name} 不用 token 连接，请走授权页面。`)
+    const raw = body && typeof body === 'object' ? (body as { token?: unknown }).token : undefined
+    const token = typeof raw === 'string' ? raw.trim() : ''
+    if (!token || token.length > TOKEN_MAX || /\s/.test(token)) throw new ConnectorError('invalid', '把完整的 token 粘贴进来（不含空格和换行）。')
+    const account = await entry.account(token, this.http, this.apis)
+    const now = this.now()
+    this.store.putConnector({ id, account, scopes: ['token'], secret: seal(this.key, token, id), status: 'connected', connectedAt: now })
+    this.cache.delete(id)
+    this.log(`connector ${id} connected with a personal token`)
+    return this.info(entry)
+  }
+
   private async disconnectProvider(provider: CatalogEntry['provider']): Promise<void> {
     for (const other of CATALOG) if (other.provider === provider) await this.disconnect(other.id)
   }
@@ -427,6 +571,7 @@ export class Connectors {
   /** Starts authorization: returns the provider URL to open in the user's browser. */
   begin(id: string, redirectUri: string): { url: string; expiresAt: number } {
     const connector = this.entry(id)
+    if (connector.auth !== 'oauth') throw new ConnectorError('invalid', `${connector.name} 用 token 连接：在设置里粘贴你在 ${connector.name} 生成的 token。`)
     const client = this.client()
     const now = this.now()
     for (const [state, grant] of this.pending) if (grant.expiresAt <= now) this.pending.delete(state)
@@ -475,7 +620,7 @@ export class Connectors {
     const missing = grant.connector.scopes.filter(s => !scopes.includes(s))
     let account: string
     try {
-      account = await grant.connector.account(token.access_token, this.http)
+      account = await grant.connector.account(token.access_token, this.http, this.apis)
     } catch (error) {
       // Nothing was stored, so don't leave an orphaned grant on the user's account.
       await this.revoke(grant.connector.id, token.refresh_token)
@@ -507,7 +652,8 @@ export class Connectors {
     } catch (error) {
       this.log(`connector ${id}: stored grant unreadable, not revoked: ${(error as Error).message}`)
     }
-    if (refreshToken) await this.revoke(id, refreshToken)
+    // A personal token is the user's to revoke at the provider; Google grants are revoked here.
+    if (refreshToken && this.entry(id).auth === 'oauth') await this.revoke(id, refreshToken)
     this.store.deleteConnector(id)
     this.log(`connector ${id} disconnected`)
     return true
@@ -529,6 +675,15 @@ export class Connectors {
     const row = this.store.getConnector(id)
     if (!row) throw new ConnectorError('not_connected', `${id} is not connected`)
     if (row.status !== 'connected') throw new ConnectorError('reauth_required', `${id} needs to be connected again`)
+    if (this.entry(id).auth === 'token') {
+      let token: string
+      try {
+        token = unseal(this.key, row.secret, id)
+      } catch {
+        throw new ConnectorError('reauth_required', `${id} needs to be connected again`)
+      }
+      return Promise.resolve({ accessToken: token, expiresAt: this.now() + PERSONAL_TOKEN_TTL_MS, account: row.account ?? '', scopes: row.scopes })
+    }
     const cached = this.cache.get(id)
     if (cached && cached.expiresAt - this.now() > TOKEN_MARGIN_MS) {
       return Promise.resolve({ ...cached, account: row.account ?? '', scopes: row.scopes })

@@ -52,6 +52,8 @@ test('a due task goes to the agent as a background job; its subagent shows in th
     assert.equal(running.agent.background[0].id, started.id)
     const finished = await client.event('subagent_finished')
     assert.deepEqual([finished.id, finished.outcome, finished.summary, finished.description], [started.id, 'completed', 'Sunny, 31°C.', 'Look up the weather'])
+    // The subagent's own calls, apart from the conversation's.
+    assert.deepEqual(finished.usage, { calls: 2, input: 8000, cached: 4000, output: 100, context: 5000 })
     await client.next(f => f.type === 'agent' && f.agent.background === undefined)
     assert.match((await client.event('assistant_message', e => /forecast/.test(e.text))).text, /sunny/)
     client.close()

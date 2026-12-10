@@ -18,9 +18,13 @@ import {
   type BrowserHandoffRequest,
   type CredentialCard,
   type ClientMessage,
+  type CompactTrigger,
+  type TokenUsage,
   type ConversationEvent,
   type ErrorCode,
   type CredentialStatus,
+  type ExtensionInfo,
+  type ExtensionInstallRequest,
   type ModelSettings,
   type MailAlert,
   type Reminder,
@@ -43,6 +47,7 @@ import {
   subagentResult,
   taskPrompt,
   translateSessionEvent,
+  addUsage,
   type PendingTool,
   type PromptAttachment,
 } from './translate.js'
@@ -84,6 +89,15 @@ const MAX_REPLAY = 1000
 /** Saving a large file in the container can take a while over a slow link. */
 const ATTACHMENT_SAVE_TIMEOUT_MS = 120_000
 const SETTINGS_CALL_TIMEOUT_MS = 15_000
+/** Installing a package downloads it and may run npm; give it time. */
+const EXTENSION_INSTALL_TIMEOUT_MS = 5 * 60_000
+/** How often the idle check looks. */
+const IDLE_CHECK_MS = 60_000
+/** A /compact can take a model call over a long history. */
+const COMPACT_TIMEOUT_MS = 10 * 60_000
+/** How long a /compact's trigger waits for its `compacted` event. */
+const COMPACT_TRIGGER_TTL_MS = 10 * 60_000
+const IDLE_TRIED_KEY = 'idle_compact_tried_seq'
 
 type Phase = 'starting' | 'ready' | 'restarting' | 'unavailable'
 
@@ -101,6 +115,8 @@ export class Conversation {
   /** Bumped whenever a new (re)initialization starts; stale ones stop early. */
   private readyGeneration = 0
   private readonly pendingTools = new Map<string, PendingTool>()
+  /** Token usage so far, by dsh session: the conversation's current turn, each subagent's run. */
+  private readonly usage = new Map<string, TokenUsage>()
   /** Descriptions of delegation calls (`subagent`) whose child has not started yet, oldest first. */
   private readonly delegations: Array<string | undefined> = []
   /** Subagents started from the main session that are still running, by child session id. */
@@ -129,6 +145,18 @@ export class Conversation {
   private readonly answeringCredential = new Set<string>()
   // Browser cards (see requestBrowserHandoff): the tool call waiting on each.
   private readonly browserWaiters = new Map<string, (outcome: BrowserHandoffOutcome) => void>()
+  /** The gateway asked for a /compact because the user is away, and it has not answered yet. */
+  private idleCompacting = false
+  /**
+   * Who asked for the compaction in flight. dsh answers the /compact query at once and compacts in
+   * the background, so this waits for the next `compacted` event (or expires).
+   */
+  private compactTrigger: { trigger: 'idle' | 'manual'; until: number } | undefined
+  /** The compaction in progress, between dsh's compaction/start and compaction/end. */
+  private compacting: { since: number; trigger: CompactTrigger } | undefined
+  private readonly idleTimer: ReturnType<typeof setInterval>
+  /** Installed packages changed while a turn ran: restart the runtime once it is idle. */
+  private pendingExtensionRestart = false
 
   constructor(private readonly options: ConversationOptions) {
     this.store = options.store
@@ -144,13 +172,70 @@ export class Conversation {
     )
     // Credential cards from before a restart: nothing polls for them any more.
     for (const stored of this.store.openCards()) if (stored.card.kind === 'credential' || stored.card.kind === 'browser') this.closeCard(stored.card.id, 'aborted')
+    this.idleTimer = setInterval(() => void this.checkIdle(), IDLE_CHECK_MS)
+    this.idleTimer.unref?.()
+  }
+
+  stop(): void {
+    clearInterval(this.idleTimer)
+  }
+
+  /**
+   * Compacts the conversation once the user has been away for the chosen number of hours
+   * (ModelSettings.idleCompactHours), so their next message starts from a short context instead
+   * of a cold, long one. Only when the agent is ready and idle with nothing queued, and once per
+   * absence: not again until the user has written since. Answers whether it asked.
+   */
+  async checkIdle(now = Date.now()): Promise<boolean> {
+    const hours = this.options.settings.idleCompactHours()
+    if (hours <= 0 || this.idleCompacting) return false
+    if (!this.agent.connected || this.phase !== 'ready' || this.activity !== 'idle' || this.store.outbox().length > 0) return false
+    const lastUser = this.store.lastEventOfKind('user_message')
+    if (!lastUser || now - lastUser.time < hours * 3_600_000) return false
+    const lastCompact = this.store.lastEventOfKind('compacted')
+    if (lastCompact && lastCompact.seq > lastUser.seq) return false
+    if (this.store.getMeta(IDLE_TRIED_KEY) === String(lastUser.seq)) return false
+    this.store.setMeta(IDLE_TRIED_KEY, String(lastUser.seq))
+    this.idleCompacting = true
+    this.compactTrigger = { trigger: 'idle', until: Date.now() + COMPACT_TRIGGER_TTL_MS }
+    this.log(`user away ${hours}h: compacting the conversation`)
+    try {
+      // session/query understands dsh's own commands; /compact is not a user message.
+      await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks: [{ type: 'text', text: '/compact' }] }, COMPACT_TIMEOUT_MS)
+    } catch (error) {
+      this.log(`idle compaction failed: ${(error as Error).message}`)
+    } finally {
+      this.idleCompacting = false
+    }
+    return true
+  }
+
+  /**
+   * The user's /compact: compact the conversation now through dsh's own command (not a user
+   * message). The `compacted` event follows from the agent's compaction events.
+   */
+  async compactNow(): Promise<{ text: string }> {
+    if (!this.agent.connected || this.phase !== 'ready') throw new SettingsError(503, 'agent_offline', 'Circle 的 agent 现在不在线，等它连上再试。')
+    if (this.activity !== 'idle' || this.idleCompacting) throw new SettingsError(409, 'busy', 'agent 正在工作，等它停下再压缩。')
+    this.idleCompacting = true
+    this.compactTrigger = { trigger: 'manual', until: Date.now() + COMPACT_TRIGGER_TTL_MS }
+    try {
+      // dsh accepts the command and compacts in the background; the `compacted` event marks the end.
+      await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks: [{ type: 'text', text: '/compact' }] }, COMPACT_TIMEOUT_MS)
+      return { text: '正在压缩对话。' }
+    } catch (error) {
+      this.compactTrigger = undefined
+      throw new SettingsError(409, 'compact_failed', (error as Error).message)
+    } finally {
+      this.idleCompacting = false
+    }
   }
 
   status(): AgentStatus {
     const model = this.options.settings.get().model
     if (!this.agent.connected) return { state: 'offline', model }
     const background = [...this.background.values()]
-    const base = { model, ...(this.detail ? { detail: this.detail } : {}), ...(background.length > 0 ? { background } : {}) }
+    const base = { model, ...(this.detail ? { detail: this.detail } : {}), ...(background.length > 0 ? { background } : {}), ...(this.compacting ? { compacting: this.compacting } : {}) }
     if (this.phase === 'ready') return { state: this.activity, ...base }
     return { state: this.phase, ...base }
   }
@@ -169,19 +254,25 @@ export class Conversation {
     this.readyGeneration += 1
     this.phase = 'starting'
     this.detail = undefined
+    this.compacting = undefined
     this.broadcastStatus()
   }
 
   /** The runtime process is gone: end its turn for clients and close the questions it asked. */
   private forgetRuntime(): void {
     // dsh writes no turn/end for a turn cut short by its process exiting.
-    if (this.activity === 'running') this.record({ kind: 'turn_end', outcome: 'aborted' })
+    if (this.activity === 'running') {
+      const usage = this.usage.get(this.options.sessionId)
+      this.record({ kind: 'turn_end', outcome: 'aborted', ...(usage ? { usage } : {}) })
+    }
     this.activity = 'idle'
     this.pendingTools.clear()
+    this.usage.clear()
     // Subagents live in the runtime process: they are gone with it.
     for (const task of this.background.values()) this.record({ kind: 'subagent_finished', id: task.id, ...(task.description ? { description: task.description } : {}), outcome: 'aborted' })
     this.background.clear()
     this.delegations.length = 0
+    this.compacting = undefined
     for (const card of this.store.openCards()) {
       this.closeCard(card.card.id, 'aborted')
       if (card.card.kind === 'credential') this.settleCredential(card.card.id, { status: 'aborted' })
@@ -260,10 +351,41 @@ export class Conversation {
       case 'session.event': {
         // A subagent's own session: not shown, but its tool calls are remembered so an approval
         // card it asks for can show the call.
+        if (params?.event?.type === 'assistant/message' && typeof params.sessionId === 'string') {
+          const total = addUsage(this.usage.get(params.sessionId), params.event.data?.usage)
+          if (total) this.usage.set(params.sessionId, total)
+        }
         if (params?.sessionId !== this.options.sessionId) return void translateSessionEvent(params?.event, this.pendingTools)
         const event = params.event
         if (event?.type === 'tool/call' && SUBAGENT_TOOLS.has(String(event.data?.name))) this.delegations.push(delegationDescription(event.data?.arguments))
-        for (const translated of translateSessionEvent(event, this.pendingTools)) this.record(translated)
+        if (event?.type === 'compaction/start') {
+          const asked = this.compactTrigger && this.compactTrigger.until > Date.now() ? this.compactTrigger.trigger : 'auto'
+          this.compacting = { since: Date.now(), trigger: asked }
+          this.broadcastStatus()
+        } else if (event?.type === 'compaction/end') {
+          const failed = typeof event.data?.error === 'string' || (event.data?.error !== undefined && event.data?.error !== null)
+          if (failed) {
+            if (this.compacting?.trigger === 'manual' || this.compactTrigger?.trigger === 'manual') this.compactTrigger = undefined
+            this.record({ kind: 'notice', level: 'warning', code: 'compact_failed', text: 'Compacting the conversation failed; it was left as it was.' })
+          }
+          this.compacting = undefined
+          this.broadcastStatus()
+        }
+        for (const translated of translateSessionEvent(event, this.pendingTools)) {
+          if (translated.kind === 'turn_end') {
+            const usage = this.usage.get(this.options.sessionId)
+            this.usage.delete(this.options.sessionId)
+            this.record(usage ? { ...translated, usage } : translated)
+            continue
+          }
+          if (translated.kind !== 'compacted') {
+            this.record(translated)
+            continue
+          }
+          const asked = this.compactTrigger && this.compactTrigger.until > Date.now() ? this.compactTrigger.trigger : undefined
+          this.compactTrigger = undefined
+          this.record(asked ? { ...translated, trigger: asked } : translated)
+        }
         return
       }
       case 'subagent.started': {
@@ -279,7 +401,9 @@ export class Conversation {
         if (params?.parentSessionId !== this.options.sessionId || typeof params.childSessionId !== 'string') return
         const task = this.background.get(params.childSessionId)
         this.background.delete(params.childSessionId)
-        this.record({ kind: 'subagent_finished', id: params.childSessionId, ...(task?.description ? { description: task.description } : {}), ...subagentResult(params) })
+        const usage = this.usage.get(params.childSessionId)
+        this.usage.delete(params.childSessionId)
+        this.record({ kind: 'subagent_finished', id: params.childSessionId, ...(task?.description ? { description: task.description } : {}), ...subagentResult(params), ...(usage ? { usage } : {}) })
         this.broadcastStatus()
         return
       }
@@ -288,6 +412,7 @@ export class Conversation {
         this.activity = params.status === 'running' ? 'running' : 'idle'
         if (this.phase === 'ready') this.broadcastStatus()
         if (this.activity === 'idle' && this.pendingApply) void this.applySettings(this.pendingApply)
+        if (this.activity === 'idle' && this.pendingExtensionRestart) void this.restartForExtensions()
         return
       case 'user-question.cancelled': {
         const card = this.store.openCards().find(c => c.requestId === params?.requestId)
@@ -573,12 +698,13 @@ export class Conversation {
     const hash = this.options.settings.agentHash()
     const routes = this.options.settings.agentRoutes()
     const compaction = this.options.settings.agentCompaction()
+    const context = this.options.settings.agentContext()
     // A fresh container has no settings file, which means no endpoints and the default compaction: nothing to restart for.
-    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0 && !compaction)) return 'ok'
+    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0 && !compaction && !context)) return 'ok'
     try {
       const result = await this.agent.request<{ restarting?: boolean }>(
         'circle/settings.apply',
-        { hash, providers: routes, ...(compaction ? { compaction } : {}) },
+        { hash, providers: routes, ...(compaction ? { compaction } : {}), ...(context ? { context } : {}) },
         SETTINGS_CALL_TIMEOUT_MS,
       )
       this.log('sent the model endpoints to the agent')
@@ -717,6 +843,104 @@ export class Conversation {
     const event = this.record({ kind: 'mail_alert', connector, alerts })
     this.store.enqueuePrompt({ clientId: `mail:${connector}:${event.seq}`, text: mailPrompt(alerts, now), seq: event.seq, attachments: [] })
     void this.flushOutbox()
+  }
+
+  /** A recap the 回顾 plugin wrote while the user was away: shown in the conversation as is. */
+  recap(input: { title: string; text: string; sources?: string[] }): ConversationEvent {
+    return this.record({ kind: 'recap', title: input.title, text: input.text, ...(input.sources?.length ? { sources: input.sources } : {}) })
+  }
+
+  /** When the user last wrote, and the last recap: for background work that waits until they are away. */
+  activitySummary(): { lastUserAt?: number; lastRecapAt?: number } {
+    const user = this.store.lastEventOfKind('user_message')
+    const recap = this.store.lastEventOfKind('recap')
+    return { ...(user ? { lastUserAt: user.time } : {}), ...(recap ? { lastRecapAt: recap.time } : {}) }
+  }
+
+  // ------------------------------------------------------------------ installed plugins and connectors
+
+  /**
+   * The packages the user installed, as agent-host keeps them. Undefined while the agent is
+   * offline; throws SettingsError(501) for an agent that cannot install packages.
+   */
+  async extensions(): Promise<ExtensionInfo[] | undefined> {
+    if (!this.agent.connected) return undefined
+    const answer = await this.extensionCall('circle/extensions.list', {}, SETTINGS_CALL_TIMEOUT_MS)
+    return Array.isArray(answer?.extensions) ? (answer.extensions as ExtensionInfo[]) : []
+  }
+
+  async installExtension(request: ExtensionInstallRequest): Promise<ExtensionInfo> {
+    const answer = await this.extensionCall('circle/extensions.install', request, EXTENSION_INSTALL_TIMEOUT_MS)
+    this.requestExtensionRestart()
+    return answer.extension as ExtensionInfo
+  }
+
+  async setExtensionEnabled(id: string, enabled: boolean): Promise<ExtensionInfo> {
+    const answer = await this.extensionCall('circle/extensions.set', { id, enabled }, SETTINGS_CALL_TIMEOUT_MS)
+    this.requestExtensionRestart()
+    return answer.extension as ExtensionInfo
+  }
+
+  async removeExtension(id: string): Promise<void> {
+    await this.extensionCall('circle/extensions.remove', { id }, SETTINGS_CALL_TIMEOUT_MS)
+    this.requestExtensionRestart()
+  }
+
+  /** The agent's context report (circle-agent bundle/lib/context.js), or null before it measured one. */
+  async contextReport(): Promise<Record<string, any> | null> {
+    return (await this.contextCall('circle/context.report', undefined)) as Record<string, any> | null
+  }
+
+  async readMemory(): Promise<{ text: string }> {
+    return (await this.contextCall('circle/context.memory.get', undefined)) as { text: string }
+  }
+
+  async writeMemory(text: string): Promise<{ text: string }> {
+    return (await this.contextCall('circle/context.memory.set', { text })) as { text: string }
+  }
+
+  private async contextCall(method: string, params: unknown): Promise<unknown> {
+    if (!this.agent.connected) throw new SettingsError(503, 'agent_offline', 'Circle 的 agent 现在不在线，等它连上再试。')
+    try {
+      return await this.agent.request(method, params, SETTINGS_CALL_TIMEOUT_MS)
+    } catch (error) {
+      const e = error as RpcError
+      if (e.code === -32601) throw new SettingsError(501, 'unsupported', '这个版本的 agent 还不能管理上下文，先更新 Circle。')
+      if (e.code === -32602) throw new SettingsError(400, 'invalid', e.message)
+      throw new SettingsError(409, 'agent_error', e.message)
+    }
+  }
+
+  private async extensionCall(method: string, params: unknown, timeoutMs: number): Promise<any> {
+    if (!this.agent.connected) throw new SettingsError(503, 'agent_offline', 'Circle 的 agent 现在不在线，等它连上再试。')
+    try {
+      return await this.agent.request(method, params, timeoutMs)
+    } catch (error) {
+      const e = error as RpcError
+      if (e.code === -32601) throw new SettingsError(501, 'unsupported', '这个版本的 agent 还不能安装插件，先更新 Circle。')
+      if (e.code === -32602) throw new SettingsError(400, 'invalid', e.message)
+      if (e.code === -32004) throw new SettingsError(404, 'not_found', e.message)
+      throw new SettingsError(409, 'install_failed', e.message)
+    }
+  }
+
+  /** Packages load when dsh starts: restart it now if idle, else when the turn ends. */
+  private requestExtensionRestart(): void {
+    if (this.activity === 'running') {
+      this.pendingExtensionRestart = true
+      return
+    }
+    void this.restartForExtensions()
+  }
+
+  private async restartForExtensions(): Promise<void> {
+    this.pendingExtensionRestart = false
+    try {
+      await this.agent.request('circle/runtime.restart', undefined, 30_000)
+      this.log('runtime restarting to load the installed plugins')
+    } catch (error) {
+      this.log(`could not restart the runtime for plugins: ${(error as Error).message}`)
+    }
   }
 
   /** Live, non-history frames (reminder changes) for every synced device. */

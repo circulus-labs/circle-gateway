@@ -61,7 +61,9 @@ test('messages sent while the agent is away are queued, then delivered and answe
     assert.deepEqual([toolEnd.name, toolEnd.isError, toolEnd.output], ['read', false, 'file a'])
     const reply = await c.event('assistant_message')
     assert.equal(reply.text, 'echo: hello')
-    await c.event('turn_end', e => e.outcome === 'completed')
+    const ended = await c.event('turn_end', e => e.outcome === 'completed')
+    // One model call in the fake turn: 1000 prompt tokens, 900 from cache.
+    assert.deepEqual(ended.usage, { calls: 1, input: 1000, cached: 900, output: 20, context: 1000 })
     assert.deepEqual(agent.state.queries, ['hello'])
     assert.equal(agent.state.initialized, 1)
     assert.equal(gw.store.outbox().length, 0)

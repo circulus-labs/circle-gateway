@@ -61,7 +61,12 @@ test('Google connectors are unavailable without an OAuth client', async () => {
   try {
     const { token } = await pair(gw)
     const list = await (await fetch(`${gw.http}/v1/connectors`, { headers: auth(token) })).json()
-    assert.deepEqual(list.connectors.map(c => [c.id, c.available, c.status]), [['gmail', false, 'disconnected']])
+    assert.deepEqual(list.connectors.map(c => [c.id, c.available, c.status]), [
+      ['gmail', false, 'disconnected'],
+      ['github', true, 'disconnected'],
+      ['notion', true, 'disconnected'],
+      ['huggingface', true, 'disconnected'],
+    ])
     const res = await fetch(`${gw.http}/v1/connectors/gmail/connect`, { method: 'POST', headers: auth(token) })
     assert.equal(res.status, 409)
     assert.equal((await res.json()).error, 'unavailable')
@@ -106,7 +111,7 @@ test('connecting Gmail: consent, callback, agent tokens, refresh, expiry, discon
     assert.equal((await fetch(callback)).status, 400, 'a state works once')
 
     const list = await (await fetch(`${gw.http}/v1/connectors`, { headers: auth(token) })).json()
-    assert.deepEqual(list.connectors.map(c => [c.id, c.available, c.status, c.account, c.outdated]), [['gmail', true, 'connected', 'me@example.com', undefined]])
+    assert.deepEqual(list.connectors.filter(c => c.auth === 'oauth').map(c => [c.id, c.available, c.status, c.account, c.outdated]), [['gmail', true, 'connected', 'me@example.com', undefined]])
 
     // 4. The refresh token is sealed at rest.
     const row = gw.store.getConnector('gmail')
@@ -477,5 +482,77 @@ test('mail watch: settings, the agent sees them with the model, checks and alert
   } finally {
     await gw.stop()
     await push.close()
+  }
+})
+
+// ---------------------------------------------------------------- personal-token connectors
+
+function fakeTokenProviders() {
+  const calls = []
+  const apis = { github: 'https://gh.test', notion: 'https://notion.test', huggingface: 'https://hf.test' }
+  const http = async (url, init = {}) => {
+    calls.push({ url, headers: init.headers })
+    const token = String(init.headers?.authorization ?? '').replace(/^Bearer /, '')
+    if (token === 'bad') return Response.json({ message: 'Bad credentials' }, { status: 401 })
+    if (url === 'https://gh.test/user') return Response.json({ login: 'octo' })
+    if (url === 'https://notion.test/v1/users/me') {
+      assert.equal(init.headers['notion-version'], '2022-06-28')
+      return Response.json({ object: 'user', name: 'Circle', bot: { workspace_name: 'My Notes' } })
+    }
+    if (url === 'https://hf.test/api/whoami-v2') return Response.json({ name: 'hf-user' })
+    throw new Error(`unexpected request to ${url}`)
+  }
+  return { http, apis, calls }
+}
+
+test('token connectors: a pasted personal token connects, is sealed, and is handed to the agent', async () => {
+  const fake = fakeTokenProviders()
+  const gw = await startGateway({ connectors: store => new Connectors({ store, key: KEY, fetch: fake.http, apis: fake.apis }) })
+  try {
+    const { token } = await pair(gw)
+    const list = await (await fetch(`${gw.http}/v1/connectors`, { headers: auth(token) })).json()
+    const github = list.connectors.find(c => c.id === 'github')
+    assert.equal(github.auth, 'token')
+    assert.ok(github.tokenHelp.url.startsWith('https://github.com/'))
+    assert.ok(github.tools.some(t => t.name === 'github_security_alerts' && t.access === 'read' && t.policy === 'allow'))
+    assert.equal(github.tools.find(t => t.name === 'github_create_issue').policy, 'ask')
+    assert.ok(list.connectors.find(c => c.id === 'huggingface').tools.every(t => t.access === 'read'))
+
+    // A refused token is the user's to fix: 400 with a readable message, nothing stored.
+    const bad = await fetch(`${gw.http}/v1/connectors/github/token`, { ...json({ token: 'bad' }), headers: { ...auth(token), 'content-type': 'application/json' } })
+    assert.equal(bad.status, 400)
+    assert.match((await bad.json()).message, /token/)
+    assert.equal(gw.store.getConnector('github'), undefined)
+
+    for (const [id, account] of [['github', 'octo'], ['notion', 'My Notes'], ['huggingface', 'hf-user']]) {
+      const res = await fetch(`${gw.http}/v1/connectors/${id}/token`, { ...json({ token: `  tok-${id}\n` }), headers: { ...auth(token), 'content-type': 'application/json' } })
+      assert.equal(res.status, 200)
+      const info = await res.json()
+      assert.deepEqual([info.status, info.account], ['connected', account])
+      const row = gw.store.getConnector(id)
+      assert.ok(!row.secret.includes(`tok-${id}`), 'stored sealed')
+      assert.equal(unseal(KEY, row.secret, id), `tok-${id}`)
+    }
+
+    // The agent sees them connected and gets the token back as an access token.
+    const agentHeaders = { authorization: `Bearer ${AGENT_TOKEN}` }
+    const connected = await (await fetch(`${gw.agentHttp}/v1/agent/connectors`, { headers: agentHeaders })).json()
+    assert.deepEqual(connected.connectors.map(c => c.id).sort(), ['github', 'huggingface', 'notion'])
+    const issued = await (await fetch(`${gw.agentHttp}/v1/agent/connectors/notion/token`, { method: 'POST', headers: agentHeaders })).json()
+    assert.equal(issued.accessToken, 'tok-notion')
+    assert.equal(issued.account, 'My Notes')
+
+    // OAuth-only routes refuse token connectors; disconnecting forgets the token without calling anyone.
+    const connect = await fetch(`${gw.http}/v1/connectors/github/connect`, { method: 'POST', headers: auth(token) })
+    assert.equal(connect.status, 400)
+    const before = fake.calls.length
+    assert.equal((await fetch(`${gw.http}/v1/connectors/github`, { method: 'DELETE', headers: auth(token) })).status, 200)
+    assert.equal(fake.calls.length, before)
+    assert.equal(gw.store.getConnector('github'), undefined)
+    // And Gmail's routes refuse a token.
+    const gmailToken = await fetch(`${gw.http}/v1/connectors/gmail/token`, { ...json({ token: 'x' }), headers: { ...auth(token), 'content-type': 'application/json' } })
+    assert.equal(gmailToken.status, 400)
+  } finally {
+    await gw.stop()
   }
 })

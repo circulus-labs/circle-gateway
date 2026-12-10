@@ -174,15 +174,17 @@ export const CATALOG = {
   ],
 }
 
-export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = false, catalog = CATALOG, rejectModels = [] } = {}) {
+export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = false, catalog = CATALOG, rejectModels = [], extensions = false, compactMs = 30 } = {}) {
   const ws = new WebSocket(gw.agentWs, { headers: { authorization: `Bearer ${token}` } })
   const { inbox, next } = inboxOf(ws)
-  const state = { initialized: 0, resumed: 0, queries: [], blocks: [], saved: [], answers: [], runtime: 1, inits: [], settings: null, settingsHash: null, credentials: {}, applies: 0, initializedWith: null }
+  const state = { initialized: 0, resumed: 0, queries: [], blocks: [], saved: [], answers: [], runtime: 1, inits: [], settings: null, settingsHash: null, credentials: {}, applies: 0, initializedWith: null, extensions: [] }
   let nextReq = 1
   const send = frame => ws.send(JSON.stringify({ jsonrpc: '2.0', ...frame }))
   const notify = (method, params) => send({ method, params })
   const event = (type, data) => notify('session.event', { sessionId: 'main', event: { type, seq: 0, time: Date.now(), data } })
-  const say = text => event('assistant/message', { turn: 1, step: 1, message: { id: 'm', role: 'assistant', content: [{ type: 'text', text }] }, stream: [] })
+  // Each call: 1000 prompt tokens, 900 of them read from cache, 20 written.
+  const usage = { inputTokens: 100, outputTokens: 20, cacheReadTokens: 900, cacheWriteTokens: 0, totalTokens: 1020 }
+  const say = text => event('assistant/message', { turn: 1, step: 1, message: { id: 'm', role: 'assistant', content: [{ type: 'text', text }] }, stream: [], usage })
 
   const ask = (method, params, id = `${method}-${nextReq++}`) => {
     send({ id, method, params })
@@ -213,7 +215,24 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         state.blocks.push(frame.params.contentBlocks)
         reply({ kind: 'prompt', messageId: `msg-${state.queries.length}` })
         notify('session.status', { sessionId: 'main', status: 'running' })
-        if (text === 'ask') {
+        if (text === '/compact') {
+          // Like dsh-command-compact: older history becomes one summary, no assistant message.
+          // dsh has answered the query by now and compacts in the background.
+          state.compacts = (state.compacts ?? 0) + 1
+          const id = `c${state.compacts}`
+          // compaction/start comes at once; the summary when the model has written it.
+          setTimeout(() => event('compaction/start', { compactionId: id }), 5)
+          setTimeout(() => {
+            event('compaction/summary', { compactionId: id, summary: 'earlier talk', shadowedSeqs: [1, 2, 3], shadowedTokenCount: 4200 })
+            event('compaction/end', { compactionId: id })
+            notify('session.status', { sessionId: 'main', status: 'idle' })
+          }, compactMs)
+          return
+        } else if (text === 'long') {
+          // A turn long enough that the agent compacts on its own on the way.
+          event('compaction/summary', { compactionId: 'auto', summary: 'x', shadowedSeqs: [1], shadowedTokenCount: 900 })
+          say('done after compacting')
+        } else if (text === 'ask') {
           const answer = await ask('user-question/ask', { requestId: 'r1', sessionId: 'main', questions: [{ id: 'q', question: 'Which time?', options: [{ label: '15:30' }, { label: '16:00' }] }] })
           state.answers.push(answer)
           say(`you picked ${JSON.stringify(answer)}`)
@@ -236,6 +255,7 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
           notify('session.status', { sessionId: 'main', status: 'idle' })
           // The child's own tool call: not shown, but remembered for its approval cards.
           notify('session.event', { sessionId: child, event: { type: 'tool/call', seq: 0, time: Date.now(), data: { turn: 1, step: 1, callId: `${child}-c`, name: 'web_fetch', arguments: '{"url":"https://weather.example"}' } } })
+          for (const prompt of [3000, 5000]) notify('session.event', { sessionId: child, event: { type: 'assistant/message', seq: 0, time: Date.now(), data: { turn: 1, step: 1, message: { id: 'cm', role: 'assistant', content: [] }, usage: { inputTokens: prompt - 2000, outputTokens: 50, cacheReadTokens: 2000 } } } })
           await new Promise(r => setTimeout(r, state.delegateMs ?? 50))
           notify('subagent.finished', { provider: 'spawn', agentId: child, parentSessionId: 'main', childSessionId: child, status: 'ok', stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Sunny, 31°C.' }] })
           notify('session.status', { sessionId: 'main', status: 'running' })
@@ -266,6 +286,7 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         state.settingsHash = frame.params.hash
         state.settings = frame.params.providers
         state.compaction = frame.params.compaction
+        state.context = frame.params.context
         if (changed) state.applies += 1
         reply({ changed, restarting: changed })
         if (changed) restart()
@@ -292,6 +313,40 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         reply({})
         restart()
         return
+      case 'circle/context.report':
+        if (!settings) break
+        return reply(state.contextReport ?? null)
+      case 'circle/context.memory.get':
+        if (!settings) break
+        return reply({ text: state.memory ?? '' })
+      case 'circle/context.memory.set':
+        if (!settings) break
+        state.memory = frame.params.text
+        return reply({ text: frame.params.text })
+      case 'circle/extensions.list':
+        if (!extensions) break
+        return reply({ extensions: state.extensions })
+      case 'circle/extensions.install': {
+        if (!extensions) break
+        const { kind, source, spec } = frame.params
+        if (spec.includes('missing')) return send({ id: frame.id, error: { code: -32003, message: `npm has no package ${spec}` } })
+        const id = spec.replace(/^@/, '').replace(/[/@#].*$/, '').replace(/[^\w.-]/g, '-')
+        const ext = { id, kind, source, spec, packageName: spec, name: spec, enabled: true, installedAt: Date.now() }
+        state.extensions = [...state.extensions.filter(e => e.id !== id), ext]
+        return reply({ extension: ext })
+      }
+      case 'circle/extensions.set': {
+        if (!extensions) break
+        const ext = state.extensions.find(e => e.id === frame.params.id)
+        if (!ext) return send({ id: frame.id, error: { code: -32004, message: 'no such package' } })
+        ext.enabled = frame.params.enabled
+        return reply({ extension: ext })
+      }
+      case 'circle/extensions.remove':
+        if (!extensions) break
+        if (!state.extensions.some(e => e.id === frame.params.id)) return send({ id: frame.id, error: { code: -32004, message: 'no such package' } })
+        state.extensions = state.extensions.filter(e => e.id !== frame.params.id)
+        return reply({ ok: true })
     }
     return send({ id: frame.id, error: { code: -32601, message: `no ${frame.method}` } })
   })
