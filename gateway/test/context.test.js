@@ -2,7 +2,7 @@
 // USER.md go through the gateway.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { fakeAgent, pair, startGateway, until } from './helpers.js'
+import { connectClient, fakeAgent, pair, startGateway, until } from './helpers.js'
 
 async function api(gw, token, method, path, body) {
   const res = await fetch(`${gw.http}${path}`, {
@@ -78,9 +78,14 @@ test('/compact: sends dsh\'s command, not a user message; refused while offline'
     assert.equal((await api(gw, token, 'POST', '/v1/conversation/compact')).status, 503)
     const agent = await fakeAgent(gw, { settings: true })
     await until(() => gw.gateway.conversation.status().state === 'idle')
+    const c = await connectClient(gw, token)
     const res = await api(gw, token, 'POST', '/v1/conversation/compact')
     assert.equal(res.status, 200, JSON.stringify(res.body))
     assert.deepEqual(agent.state.queries, ['/compact'])
+    // While dsh compacts, clients see it in the agent status; it goes away when it ends.
+    const during = await c.next(f => f.type === 'agent' && f.agent.compacting)
+    assert.equal(during.agent.compacting.trigger, 'manual')
+    await c.next(f => f.type === 'agent' && !f.agent.compacting)
     await until(() => gw.gateway.store.lastEventOfKind('compacted') !== undefined)
     // The event comes after dsh answered the query; it is still marked as the user's.
     assert.equal(gw.gateway.store.lastEventOfKind('compacted').trigger, 'manual')

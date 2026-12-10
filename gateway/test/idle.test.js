@@ -53,16 +53,14 @@ test('idle compaction: after the chosen hours away, once per absence, never whil
 
     // Turned off: never.
     const settings = gw.gateway.settings.get()
-    const off = await api(gw, token, 'PATCH', '/v1/settings', { revision: settings.revision, idleCompactHours: 0, compactDivider: false })
+    const off = await api(gw, token, 'PATCH', '/v1/settings', { revision: settings.revision, idleCompactHours: 0 })
     assert.equal(off.status, 200)
     assert.equal(off.body.idleCompactHours, 0)
-    assert.equal(off.body.compactDivider, false)
     assert.equal(await conversation.checkIdle(Date.now() + 100 * HOUR), false)
 
-    // 1 hour, and the divider back on (null = default, so the field goes away).
-    const one = await api(gw, token, 'PATCH', '/v1/settings', { revision: off.body.revision, idleCompactHours: 1, compactDivider: null })
+    // 1 hour.
+    const one = await api(gw, token, 'PATCH', '/v1/settings', { revision: off.body.revision, idleCompactHours: 1 })
     assert.equal(one.body.idleCompactHours, 1)
-    assert.equal('compactDivider' in one.body, false)
     // (The agent's own compaction above already counts for that absence; a new message starts another.)
     assert.equal(await conversation.checkIdle(Date.now() + 100 * HOUR), false)
     c.send({ type: 'user_message', id: 'u3', text: 'again' })

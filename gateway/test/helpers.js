@@ -174,7 +174,7 @@ export const CATALOG = {
   ],
 }
 
-export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = false, catalog = CATALOG, rejectModels = [], extensions = false } = {}) {
+export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = false, catalog = CATALOG, rejectModels = [], extensions = false, compactMs = 30 } = {}) {
   const ws = new WebSocket(gw.agentWs, { headers: { authorization: `Bearer ${token}` } })
   const { inbox, next } = inboxOf(ws)
   const state = { initialized: 0, resumed: 0, queries: [], blocks: [], saved: [], answers: [], runtime: 1, inits: [], settings: null, settingsHash: null, credentials: {}, applies: 0, initializedWith: null, extensions: [] }
@@ -218,12 +218,13 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
           // dsh has answered the query by now and compacts in the background.
           state.compacts = (state.compacts ?? 0) + 1
           const id = `c${state.compacts}`
+          // compaction/start comes at once; the summary when the model has written it.
+          setTimeout(() => event('compaction/start', { compactionId: id }), 5)
           setTimeout(() => {
-            event('compaction/start', { compactionId: id })
             event('compaction/summary', { compactionId: id, summary: 'earlier talk', shadowedSeqs: [1, 2, 3], shadowedTokenCount: 4200 })
             event('compaction/end', { compactionId: id })
             notify('session.status', { sessionId: 'main', status: 'idle' })
-          }, 30)
+          }, compactMs)
           return
         } else if (text === 'long') {
           // A turn long enough that the agent compacts on its own on the way.

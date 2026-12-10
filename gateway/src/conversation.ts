@@ -18,6 +18,7 @@ import {
   type BrowserHandoffRequest,
   type CredentialCard,
   type ClientMessage,
+  type CompactTrigger,
   type ConversationEvent,
   type ErrorCode,
   type CredentialStatus,
@@ -147,6 +148,8 @@ export class Conversation {
    * the background, so this waits for the next `compacted` event (or expires).
    */
   private compactTrigger: { trigger: 'idle' | 'manual'; until: number } | undefined
+  /** The compaction in progress, between dsh's compaction/start and compaction/end. */
+  private compacting: { since: number; trigger: CompactTrigger } | undefined
   private readonly idleTimer: ReturnType<typeof setInterval>
   /** Installed packages changed while a turn ran: restart the runtime once it is idle. */
   private pendingExtensionRestart = false
@@ -215,7 +218,7 @@ export class Conversation {
     try {
       // dsh accepts the command and compacts in the background; the `compacted` event marks the end.
       await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks: [{ type: 'text', text: '/compact' }] }, COMPACT_TIMEOUT_MS)
-      return { text: '正在压缩对话，完成后会在对话里画一道撕痕。' }
+      return { text: '正在压缩对话。' }
     } catch (error) {
       this.compactTrigger = undefined
       throw new SettingsError(409, 'compact_failed', (error as Error).message)
@@ -228,7 +231,7 @@ export class Conversation {
     const model = this.options.settings.get().model
     if (!this.agent.connected) return { state: 'offline', model }
     const background = [...this.background.values()]
-    const base = { model, ...(this.detail ? { detail: this.detail } : {}), ...(background.length > 0 ? { background } : {}) }
+    const base = { model, ...(this.detail ? { detail: this.detail } : {}), ...(background.length > 0 ? { background } : {}), ...(this.compacting ? { compacting: this.compacting } : {}) }
     if (this.phase === 'ready') return { state: this.activity, ...base }
     return { state: this.phase, ...base }
   }
@@ -247,6 +250,7 @@ export class Conversation {
     this.readyGeneration += 1
     this.phase = 'starting'
     this.detail = undefined
+    this.compacting = undefined
     this.broadcastStatus()
   }
 
@@ -260,6 +264,7 @@ export class Conversation {
     for (const task of this.background.values()) this.record({ kind: 'subagent_finished', id: task.id, ...(task.description ? { description: task.description } : {}), outcome: 'aborted' })
     this.background.clear()
     this.delegations.length = 0
+    this.compacting = undefined
     for (const card of this.store.openCards()) {
       this.closeCard(card.card.id, 'aborted')
       if (card.card.kind === 'credential') this.settleCredential(card.card.id, { status: 'aborted' })
@@ -341,6 +346,19 @@ export class Conversation {
         if (params?.sessionId !== this.options.sessionId) return void translateSessionEvent(params?.event, this.pendingTools)
         const event = params.event
         if (event?.type === 'tool/call' && SUBAGENT_TOOLS.has(String(event.data?.name))) this.delegations.push(delegationDescription(event.data?.arguments))
+        if (event?.type === 'compaction/start') {
+          const asked = this.compactTrigger && this.compactTrigger.until > Date.now() ? this.compactTrigger.trigger : 'auto'
+          this.compacting = { since: Date.now(), trigger: asked }
+          this.broadcastStatus()
+        } else if (event?.type === 'compaction/end') {
+          const failed = typeof event.data?.error === 'string' || (event.data?.error !== undefined && event.data?.error !== null)
+          if (failed) {
+            if (this.compacting?.trigger === 'manual' || this.compactTrigger?.trigger === 'manual') this.compactTrigger = undefined
+            this.record({ kind: 'notice', level: 'warning', code: 'compact_failed', text: 'Compacting the conversation failed; it was left as it was.' })
+          }
+          this.compacting = undefined
+          this.broadcastStatus()
+        }
         for (const translated of translateSessionEvent(event, this.pendingTools)) {
           if (translated.kind !== 'compacted') {
             this.record(translated)

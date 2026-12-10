@@ -124,8 +124,6 @@ export class ModelSettingsStore {
     else if (patch.idleCompactHours !== undefined) next.idleCompactHours = patch.idleCompactHours
     if (patch.compactModel === null) delete next.compactModel
     else if (patch.compactModel !== undefined) next.compactModel = patch.compactModel
-    if (patch.compactDivider === null || patch.compactDivider === true) delete next.compactDivider
-    else if (patch.compactDivider !== undefined) next.compactDivider = patch.compactDivider
     if (patch.context === null || (patch.context && Object.keys(patch.context).length === 0)) delete next.context
     else if (patch.context !== undefined) next.context = patch.context
     this.check(next, catalog)
@@ -267,7 +265,6 @@ export class ModelSettingsStore {
         ...(current.compactAt ? { compactAt: current.compactAt } : {}),
         ...(current.idleCompactHours !== undefined ? { idleCompactHours: current.idleCompactHours } : {}),
         ...(current.compactModel ? { compactModel: current.compactModel } : {}),
-        ...(current.compactDivider !== undefined ? { compactDivider: current.compactDivider } : {}),
         ...(current.context ? { context: current.context } : {}),
       }
       if (part.model !== undefined) {

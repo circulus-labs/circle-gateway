@@ -52,7 +52,16 @@ export interface AgentStatus {
    * conversation is free while they run, and each one reports back when it ends.
    */
   background?: BackgroundTask[]
+  /**
+   * The conversation is being compacted (older history summarised), since `since`; `trigger` as in
+   * the `compacted` event that follows. Absent when not compacting. Clients show a one-line
+   * "compacting" row while it lasts.
+   */
+  compacting?: { since: number; trigger: CompactTrigger }
 }
+
+/** Who asked for a compaction: the user's /compact, the gateway after the user was away, or the agent as the context filled. */
+export type CompactTrigger = 'idle' | 'auto' | 'manual'
 
 /** A subagent the agent started from the main conversation; see `subagent_started`. */
 export interface BackgroundTask {
@@ -258,10 +267,10 @@ export type ConversationEvent = EventBase &
      * the summary and the recent tail). `idle`: the gateway asked for it after the user had been
      * away for `ModelSettings.idleCompactHours`; `manual`: the user's /compact
      * (`POST /v1/conversation/compact`); `auto`: the agent did it on its own as the context
-     * filled up. Clients draw a torn-receipt divider here unless the user turned it off
-     * (`ModelSettings.compactDivider`).
+     * filled up. `tokens`: how much history was folded into the summary. Clients show a quiet
+     * one-line note here.
      */
-    | { kind: 'compacted'; trigger: 'idle' | 'auto' | 'manual'; items?: number; tokens?: number }
+    | { kind: 'compacted'; trigger: CompactTrigger; items?: number; tokens?: number }
     /**
      * A recap the 回顾 plugin wrote while the user was away: a read-only look over their connected
      * accounts (recent GitHub work, Notion notes, mail…) with what needs attention. Markdown.
@@ -287,7 +296,7 @@ export const SUBAGENT_SUMMARY_LIMIT = 600
  * - delivery_failed: the agent refused a user message (`clientId`, `reason`)
  * - model_rejected: the agent could not use a newly chosen model and is back on the previous one (`model`, `reason`)
  */
-export type NoticeCode = 'backlog_dropped' | 'delivery_failed' | 'model_rejected'
+export type NoticeCode = 'backlog_dropped' | 'delivery_failed' | 'model_rejected' | 'compact_failed'
 
 // ---------------------------------------------------------------------------
 // Client -> gateway
@@ -860,8 +869,6 @@ export interface ModelSettings {
    * default, and usually right: it reuses the model's warm cache).
    */
   compactModel?: string
-  /** Draw a torn-receipt divider in the conversation where it was compacted. Absent: on. */
-  compactDivider?: boolean
   /** What fills the model's context, by module (Settings → 上下文). Absent: the defaults. */
   context?: ContextSettings
 }
@@ -957,8 +964,6 @@ export interface SettingsPatch {
   idleCompactHours?: IdleCompactHours | null
   /** null: summaries by the conversation's own model. */
   compactModel?: string | null
-  /** null: back to the default (on). */
-  compactDivider?: boolean | null
   /** Replaces the whole context settings; null: the defaults. */
   context?: ContextSettings | null
 }
@@ -1054,10 +1059,6 @@ export function parseSettingsPatch(value: unknown): SettingsPatch | { error: str
   if (value.compactModel !== undefined) {
     if (value.compactModel !== null && (typeof value.compactModel !== 'string' || !value.compactModel.includes('/') || value.compactModel.length > 200)) return { error: 'compactModel must be "provider/model", or null' }
     patch.compactModel = value.compactModel === null ? null : (value.compactModel as string).trim()
-  }
-  if (value.compactDivider !== undefined) {
-    if (value.compactDivider !== null && typeof value.compactDivider !== 'boolean') return { error: 'compactDivider must be true, false or null' }
-    patch.compactDivider = value.compactDivider as boolean | null
   }
   if (value.context !== undefined) {
     if (value.context === null) patch.context = null
