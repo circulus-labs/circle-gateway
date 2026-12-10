@@ -74,6 +74,15 @@ interface AgentRoute {
 }
 
 /** The client's id of a catalog provider (`deepseek` for the `deepseek-official` route). */
+/** Settings saved before model entries listed custom providers' models as plain strings. */
+function upgrade(settings: ModelSettings): ModelSettings {
+  for (const provider of Object.values(settings.providers ?? {})) {
+    const models = provider.models as unknown[]
+    provider.models = models.map(m => (typeof m === 'string' ? { id: m } : (m as ModelEntry)))
+  }
+  return settings
+}
+
 export function providerId(route: string): string {
   return Object.keys(PROVIDER_ALIASES).find(name => PROVIDER_ALIASES[name] === route) ?? route
 }
@@ -104,7 +113,7 @@ export class ModelSettingsStore {
     const raw = this.store.getMeta(SETTINGS_KEY)
     if (raw) {
       try {
-        return JSON.parse(raw) as ModelSettings
+        return upgrade(JSON.parse(raw) as ModelSettings)
       } catch {
         // fall through to the defaults
       }

@@ -372,3 +372,16 @@ test('when to compact the conversation: one of the fixed points, sent to the age
     await gw.stop()
   }
 })
+
+test('custom providers saved with plain-string model lists come back as model entries', async () => {
+  const gw = await startGateway()
+  try {
+    gw.store.setMeta('model_settings', JSON.stringify({ revision: 3, model: 'qwen/qwen-plus', providers: { qwen: { name: 'Qwen', api: 'openai-completions', baseURL: 'https://dashscope.example/v1', models: ['qwen-plus', 'qwen-max'], requiresKey: true } } }))
+    const { token } = await pair(gw)
+    const { status, body } = await api(gw, token, 'GET', '/v1/settings')
+    assert.equal(status, 200)
+    assert.deepEqual(body.providers.qwen.models, [{ id: 'qwen-plus' }, { id: 'qwen-max' }])
+  } finally {
+    await gw.stop()
+  }
+})
