@@ -162,7 +162,7 @@ export const CATALOG: readonly CatalogEntry[] = [
   {
     id: 'notion',
     name: 'Notion',
-    description: '搜索和阅读你的 Notion 页面和数据库；经你同意可以新建页面、往页面里追加内容',
+    description: '搜索和阅读你的 Notion 页面和数据库；经你同意可以新建页面、追加或修改内容',
     provider: 'notion',
     auth: 'token',
     tokenHelp: {
@@ -181,7 +181,8 @@ export const CATALOG: readonly CatalogEntry[] = [
       { name: 'notion_read_page', title: '读页面', description: '读一个页面的内容', access: 'read', defaultPolicy: 'allow' },
       { name: 'notion_query_database', title: '查数据库', description: '列出数据库里的条目，可以筛选和排序', access: 'read', defaultPolicy: 'allow' },
       { name: 'notion_create_page', title: '新建页面', description: '在一个页面或数据库下新建页面', access: 'write', defaultPolicy: 'ask' },
-      { name: 'notion_append', title: '追加内容', description: '在页面末尾追加段落、列表或待办', access: 'write', defaultPolicy: 'ask' },
+      { name: 'notion_append', title: '追加内容', description: '在页面末尾追加内容', access: 'write', defaultPolicy: 'ask' },
+      { name: 'notion_edit_page', title: '修改页面', description: '把页面里的某段内容改成新的', access: 'write', defaultPolicy: 'ask' },
     ],
     account: (token, http, api) =>
       whoAmI(http, `${api.notion}/v1/users/me`, { authorization: `Bearer ${token}`, 'notion-version': NOTION_VERSION }, 'Notion', body => body?.bot?.workspace_name ?? body?.name),
