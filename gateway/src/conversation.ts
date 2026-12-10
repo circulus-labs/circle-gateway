@@ -92,6 +92,8 @@ const EXTENSION_INSTALL_TIMEOUT_MS = 5 * 60_000
 const IDLE_CHECK_MS = 60_000
 /** A /compact can take a model call over a long history. */
 const COMPACT_TIMEOUT_MS = 10 * 60_000
+/** How long a /compact's trigger waits for its `compacted` event. */
+const COMPACT_TRIGGER_TTL_MS = 10 * 60_000
 const IDLE_TRIED_KEY = 'idle_compact_tried_seq'
 
 type Phase = 'starting' | 'ready' | 'restarting' | 'unavailable'
@@ -140,6 +142,11 @@ export class Conversation {
   private readonly browserWaiters = new Map<string, (outcome: BrowserHandoffOutcome) => void>()
   /** The gateway asked for a /compact because the user is away, and it has not answered yet. */
   private idleCompacting = false
+  /**
+   * Who asked for the compaction in flight. dsh answers the /compact query at once and compacts in
+   * the background, so this waits for the next `compacted` event (or expires).
+   */
+  private compactTrigger: { trigger: 'idle' | 'manual'; until: number } | undefined
   private readonly idleTimer: ReturnType<typeof setInterval>
   /** Installed packages changed while a turn ran: restart the runtime once it is idle. */
   private pendingExtensionRestart = false
@@ -183,6 +190,7 @@ export class Conversation {
     if (this.store.getMeta(IDLE_TRIED_KEY) === String(lastUser.seq)) return false
     this.store.setMeta(IDLE_TRIED_KEY, String(lastUser.seq))
     this.idleCompacting = true
+    this.compactTrigger = { trigger: 'idle', until: Date.now() + COMPACT_TRIGGER_TTL_MS }
     this.log(`user away ${hours}h: compacting the conversation`)
     try {
       // session/query understands dsh's own commands; /compact is not a user message.
@@ -193,6 +201,27 @@ export class Conversation {
       this.idleCompacting = false
     }
     return true
+  }
+
+  /**
+   * The user's /compact: compact the conversation now through dsh's own command (not a user
+   * message). The `compacted` event follows from the agent's compaction events.
+   */
+  async compactNow(): Promise<{ text: string }> {
+    if (!this.agent.connected || this.phase !== 'ready') throw new SettingsError(503, 'agent_offline', 'Circle 的 agent 现在不在线，等它连上再试。')
+    if (this.activity !== 'idle' || this.idleCompacting) throw new SettingsError(409, 'busy', 'agent 正在工作，等它停下再压缩。')
+    this.idleCompacting = true
+    this.compactTrigger = { trigger: 'manual', until: Date.now() + COMPACT_TRIGGER_TTL_MS }
+    try {
+      // dsh accepts the command and compacts in the background; the `compacted` event marks the end.
+      await this.agent.request('session/query', { sessionId: this.options.sessionId, contentBlocks: [{ type: 'text', text: '/compact' }] }, COMPACT_TIMEOUT_MS)
+      return { text: '正在压缩对话，完成后会在对话里画一道撕痕。' }
+    } catch (error) {
+      this.compactTrigger = undefined
+      throw new SettingsError(409, 'compact_failed', (error as Error).message)
+    } finally {
+      this.idleCompacting = false
+    }
   }
 
   status(): AgentStatus {
@@ -313,7 +342,13 @@ export class Conversation {
         const event = params.event
         if (event?.type === 'tool/call' && SUBAGENT_TOOLS.has(String(event.data?.name))) this.delegations.push(delegationDescription(event.data?.arguments))
         for (const translated of translateSessionEvent(event, this.pendingTools)) {
-          this.record(translated.kind === 'compacted' && this.idleCompacting ? { ...translated, trigger: 'idle' } : translated)
+          if (translated.kind !== 'compacted') {
+            this.record(translated)
+            continue
+          }
+          const asked = this.compactTrigger && this.compactTrigger.until > Date.now() ? this.compactTrigger.trigger : undefined
+          this.compactTrigger = undefined
+          this.record(asked ? { ...translated, trigger: asked } : translated)
         }
         return
       }
@@ -625,12 +660,13 @@ export class Conversation {
     const hash = this.options.settings.agentHash()
     const routes = this.options.settings.agentRoutes()
     const compaction = this.options.settings.agentCompaction()
+    const context = this.options.settings.agentContext()
     // A fresh container has no settings file, which means no endpoints and the default compaction: nothing to restart for.
-    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0 && !compaction)) return 'ok'
+    if (status.hash === hash || (status.hash === null && Object.keys(routes).length === 0 && !compaction && !context)) return 'ok'
     try {
       const result = await this.agent.request<{ restarting?: boolean }>(
         'circle/settings.apply',
-        { hash, providers: routes, ...(compaction ? { compaction } : {}) },
+        { hash, providers: routes, ...(compaction ? { compaction } : {}), ...(context ? { context } : {}) },
         SETTINGS_CALL_TIMEOUT_MS,
       )
       this.log('sent the model endpoints to the agent')
@@ -810,6 +846,31 @@ export class Conversation {
   async removeExtension(id: string): Promise<void> {
     await this.extensionCall('circle/extensions.remove', { id }, SETTINGS_CALL_TIMEOUT_MS)
     this.requestExtensionRestart()
+  }
+
+  /** The agent's context report (circle-agent bundle/lib/context.js), or null before it measured one. */
+  async contextReport(): Promise<Record<string, any> | null> {
+    return (await this.contextCall('circle/context.report', undefined)) as Record<string, any> | null
+  }
+
+  async readMemory(): Promise<{ text: string }> {
+    return (await this.contextCall('circle/context.memory.get', undefined)) as { text: string }
+  }
+
+  async writeMemory(text: string): Promise<{ text: string }> {
+    return (await this.contextCall('circle/context.memory.set', { text })) as { text: string }
+  }
+
+  private async contextCall(method: string, params: unknown): Promise<unknown> {
+    if (!this.agent.connected) throw new SettingsError(503, 'agent_offline', 'Circle 的 agent 现在不在线，等它连上再试。')
+    try {
+      return await this.agent.request(method, params, SETTINGS_CALL_TIMEOUT_MS)
+    } catch (error) {
+      const e = error as RpcError
+      if (e.code === -32601) throw new SettingsError(501, 'unsupported', '这个版本的 agent 还不能管理上下文，先更新 Circle。')
+      if (e.code === -32602) throw new SettingsError(400, 'invalid', e.message)
+      throw new SettingsError(409, 'agent_error', e.message)
+    }
   }
 
   private async extensionCall(method: string, params: unknown, timeoutMs: number): Promise<any> {

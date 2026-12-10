@@ -256,11 +256,12 @@ export type ConversationEvent = EventBase &
     /**
      * The conversation was compacted: older history was summarised to make room (the agent keeps
      * the summary and the recent tail). `idle`: the gateway asked for it after the user had been
-     * away for `ModelSettings.idleCompactHours`; `auto`: the agent did it on its own as the context
+     * away for `ModelSettings.idleCompactHours`; `manual`: the user's /compact
+     * (`POST /v1/conversation/compact`); `auto`: the agent did it on its own as the context
      * filled up. Clients draw a torn-receipt divider here unless the user turned it off
      * (`ModelSettings.compactDivider`).
      */
-    | { kind: 'compacted'; trigger: 'idle' | 'auto'; items?: number; tokens?: number }
+    | { kind: 'compacted'; trigger: 'idle' | 'auto' | 'manual'; items?: number; tokens?: number }
     /**
      * A recap the 回顾 plugin wrote while the user was away: a read-only look over their connected
      * accounts (recent GitHub work, Notion notes, mail…) with what needs attention. Markdown.
@@ -861,6 +862,57 @@ export interface ModelSettings {
   compactModel?: string
   /** Draw a torn-receipt divider in the conversation where it was compacted. Absent: on. */
   compactDivider?: boolean
+  /** What fills the model's context, by module (Settings → 上下文). Absent: the defaults. */
+  context?: ContextSettings
+}
+
+/**
+ * The model's context, by module. The agent applies it at startup (circle-agent
+ * bundle/lib/context.js), so a change restarts the runtime once it is idle.
+ */
+export interface ContextSettings {
+  /** Replaces Circle's persona section. Absent or empty: the default persona. */
+  persona?: string
+  /** The user's standing instructions, a prompt section of their own. */
+  instructions?: string
+  /** Prompt sections by name (as GET /v1/context reports them); false switches one off. */
+  sections?: Record<string, boolean>
+  /** Tools hidden from the agent. */
+  tools?: { disabled?: string[] }
+  /**
+   * Tool outputs leave the context once used, replaced by a one-line placeholder: earlier turns'
+   * always; inside a turn, the older ones once the turn holds more than `turnBudgetTokens` (0: never
+   * inside a turn). Absent: on, 50000.
+   */
+  toolResults?: { enabled?: boolean; turnBudgetTokens?: number }
+  /** Subagents without the user profile, the Gmail guide and the tools that act for the user. Absent: on. */
+  subagents?: { slim?: boolean }
+}
+export const CONTEXT_TEXT_LIMIT = 8000
+export const MEMORY_TEXT_LIMIT = 20_000
+
+/** GET /v1/context (auth): where the tokens of the last request went, and the settings that shape it. */
+export interface ContextReport {
+  /** False while the agent has not answered a request since it started (nothing measured yet). */
+  measured: boolean
+  at?: string
+  sections: { name: string; tokens: number; enabled: boolean }[]
+  tools: { name: string; tokens: number }[]
+  hiddenTools: string[]
+  lastRequest?: { promptTokens: number; cachedTokens: number; outputTokens: number }
+  /** Characters of tool output still in the context (not yet replaced by placeholders). */
+  toolOutputChars?: number
+  settings: ContextSettings
+}
+
+/** POST /v1/conversation/compact (auth): compact now (the composer's /compact); 409 while the agent works. */
+export interface CompactResponse {
+  text: string
+}
+
+/** GET/PUT /v1/context/memory (auth): USER.md, the user's profile the agent keeps. */
+export interface MemoryDocument {
+  text: string
 }
 
 export const IDLE_COMPACT_HOURS = [0, 1, 2, 4, 8, 12, 24] as const
@@ -907,6 +959,8 @@ export interface SettingsPatch {
   compactModel?: string | null
   /** null: back to the default (on). */
   compactDivider?: boolean | null
+  /** Replaces the whole context settings; null: the defaults. */
+  context?: ContextSettings | null
 }
 
 /** PUT /v1/settings/credentials/:name (auth). DELETE removes it. Both answer a CredentialStatus. */
@@ -1004,6 +1058,14 @@ export function parseSettingsPatch(value: unknown): SettingsPatch | { error: str
   if (value.compactDivider !== undefined) {
     if (value.compactDivider !== null && typeof value.compactDivider !== 'boolean') return { error: 'compactDivider must be true, false or null' }
     patch.compactDivider = value.compactDivider as boolean | null
+  }
+  if (value.context !== undefined) {
+    if (value.context === null) patch.context = null
+    else {
+      const parsed = parseContextSettings(value.context)
+      if ('error' in parsed) return parsed
+      patch.context = parsed.context
+    }
   }
   if (value.providers !== undefined) {
     if (!isObject(value.providers)) return { error: 'providers must be an object' }
@@ -1652,3 +1714,34 @@ export type BrowserHandoffOutcome =
   | { status: 'cancelled' } // the user skipped it
   | { status: 'aborted' } // the agent stopped waiting, or the runtime restarted
 
+
+/** Validates ContextSettings from a device. */
+export function parseContextSettings(value: unknown): { context: ContextSettings } | { error: string } {
+  if (!isObject(value)) return { error: 'context must be an object' }
+  const out: ContextSettings = {}
+  for (const key of ['persona', 'instructions'] as const) {
+    const v = value[key]
+    if (v === undefined || v === null) continue
+    if (typeof v !== 'string' || v.length > CONTEXT_TEXT_LIMIT) return { error: `context.${key} must be text up to ${CONTEXT_TEXT_LIMIT} characters` }
+    if (v.trim()) out[key] = v
+  }
+  if (value.sections !== undefined) {
+    if (!isObject(value.sections) || Object.values(value.sections).some(v => typeof v !== 'boolean') || Object.keys(value.sections).length > 200) return { error: 'context.sections must map section names to true or false' }
+    out.sections = value.sections as Record<string, boolean>
+  }
+  if (value.tools !== undefined) {
+    const disabled = isObject(value.tools) ? value.tools.disabled : undefined
+    if (!isObject(value.tools) || (disabled !== undefined && (!Array.isArray(disabled) || disabled.length > 200 || disabled.some(n => typeof n !== 'string' || !/^[A-Za-z0-9_.-]{1,80}$/.test(n))))) return { error: 'context.tools.disabled must be a list of tool names' }
+    if (disabled) out.tools = { disabled: disabled as string[] }
+  }
+  if (value.toolResults !== undefined) {
+    const t = value.toolResults
+    if (!isObject(t) || (t.enabled !== undefined && typeof t.enabled !== 'boolean') || (t.turnBudgetTokens !== undefined && (!Number.isInteger(t.turnBudgetTokens) || (t.turnBudgetTokens as number) < 0 || (t.turnBudgetTokens as number) > 1_000_000))) return { error: 'context.toolResults must be { enabled?: boolean, turnBudgetTokens?: 0-1000000 }' }
+    out.toolResults = { ...(t.enabled !== undefined ? { enabled: t.enabled as boolean } : {}), ...(t.turnBudgetTokens !== undefined ? { turnBudgetTokens: t.turnBudgetTokens as number } : {}) }
+  }
+  if (value.subagents !== undefined) {
+    if (!isObject(value.subagents) || (value.subagents.slim !== undefined && typeof value.subagents.slim !== 'boolean')) return { error: 'context.subagents must be { slim?: boolean }' }
+    if (value.subagents.slim !== undefined) out.subagents = { slim: value.subagents.slim as boolean }
+  }
+  return { context: out }
+}

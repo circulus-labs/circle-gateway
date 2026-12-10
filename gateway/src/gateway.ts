@@ -80,7 +80,9 @@ import {
   type ConnectorTokenRequest,
   type AgentActivity,
   type ExtensionPatch,
+  type ContextReport,
   type ExtensionsResponse,
+  MEMORY_TEXT_LIMIT,
   parseExtensionInstall,
   RECAP_TEXT_LIMIT,
   type InfoResponse,
@@ -536,6 +538,44 @@ export class Gateway {
   }
 
   /** Packages the user installs from Settings (+): kept by agent-host, relayed here. */
+  /** Settings → 上下文: where the tokens go (the agent's report) and USER.md, the user's profile. */
+  private async onContext(req: IncomingMessage, res: ServerResponse, route: string, deviceId: string): Promise<void> {
+    try {
+      if (route === 'GET /v1/context') {
+        const report = await this.conversation.contextReport()
+        const settings = this.settings.get().context ?? {}
+        const body: ContextReport = report
+          ? {
+              measured: true,
+              ...(typeof report.at === 'string' ? { at: report.at } : {}),
+              sections: (Array.isArray(report.sections) ? report.sections : []).map((s: any) => ({ name: String(s.name), tokens: Number(s.tokens) || 0, enabled: s.enabled !== false })),
+              tools: (Array.isArray(report.tools) ? report.tools : []).map((t: any) => ({ name: String(t.name), tokens: Number(t.tokens) || 0 })),
+              hiddenTools: Array.isArray(report.hiddenTools) ? report.hiddenTools.map(String) : [],
+              ...(report.lastRequest ? { lastRequest: { promptTokens: Number(report.lastRequest.promptTokens) || 0, cachedTokens: Number(report.lastRequest.cachedTokens) || 0, outputTokens: Number(report.lastRequest.outputTokens) || 0 } } : {}),
+              ...(report.toolResults ? { toolOutputChars: Number(report.toolResults.onSurface) || 0 } : {}),
+              settings,
+            }
+          : { measured: false, sections: [], tools: [], hiddenTools: [], settings }
+        return json(res, 200, body)
+      }
+      if (route === 'GET /v1/context/memory') return json(res, 200, await this.conversation.readMemory())
+      let body: unknown
+      try {
+        body = JSON.parse(await readBody(req))
+      } catch {
+        return json(res, 400, { error: 'invalid', message: 'send a JSON body' })
+      }
+      const text = (body as { text?: unknown } | null)?.text
+      if (typeof text !== 'string' || text.length > MEMORY_TEXT_LIMIT) return json(res, 400, { error: 'invalid', message: `text must be up to ${MEMORY_TEXT_LIMIT} characters` })
+      const saved = await this.conversation.writeMemory(text)
+      this.log(`device ${deviceId} edited the memory (USER.md)`)
+      return json(res, 200, saved)
+    } catch (error) {
+      if (!(error instanceof SettingsError)) throw error
+      return json(res, error.status, { error: error.code, message: error.message })
+    }
+  }
+
   private async onExtensions(req: IncomingMessage, res: ServerResponse, route: string, deviceId: string): Promise<void> {
     const fail = (error: unknown) => {
       if (!(error instanceof SettingsError)) throw error
@@ -915,6 +955,16 @@ export class Gateway {
       return this.pluginCall(res, () =>
         pluginTool ? this.plugins.setPolicy(pluginTool[1]!, pluginTool[2]!, body?.policy, keys) : this.plugins.setEnabled(pluginSwitch![1]!, body?.enabled, keys),
       )
+    }
+    if (route === 'GET /v1/context' || route === 'GET /v1/context/memory' || route === 'PUT /v1/context/memory') return this.onContext(req, res, route, deviceId)
+    if (route === 'POST /v1/conversation/compact') {
+      try {
+        this.log(`device ${deviceId} asked to compact the conversation`)
+        return json(res, 200, await this.conversation.compactNow())
+      } catch (error) {
+        if (!(error instanceof SettingsError)) throw error
+        return json(res, error.status, { error: error.code, message: error.message })
+      }
     }
     if (route === 'GET /v1/extensions' || route === 'POST /v1/extensions' || /^(PUT|DELETE) \/v1\/extensions\/[\w.-]+$/.test(route)) return this.onExtensions(req, res, route, deviceId)
     if (route.startsWith(`${req.method} /v1/secrets`)) return this.onSecrets(req, res, route, deviceId)

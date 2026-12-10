@@ -14,6 +14,7 @@ import {
   IDLE_COMPACT_DEFAULT_HOURS,
   parseCustomProvider,
   REASONING_EFFORTS,
+  type ContextSettings,
   type CustomProvider,
   type ModelSettings,
   type ModelsResponse,
@@ -125,6 +126,8 @@ export class ModelSettingsStore {
     else if (patch.compactModel !== undefined) next.compactModel = patch.compactModel
     if (patch.compactDivider === null || patch.compactDivider === true) delete next.compactDivider
     else if (patch.compactDivider !== undefined) next.compactDivider = patch.compactDivider
+    if (patch.context === null || (patch.context && Object.keys(patch.context).length === 0)) delete next.context
+    else if (patch.context !== undefined) next.context = patch.context
     this.check(next, catalog)
     const modelChanged = next.model !== current.model || next.reasoning !== current.reasoning
     const providersChanged = this.agentHash(next) !== this.agentHash(current)
@@ -183,11 +186,17 @@ export class ModelSettingsStore {
     return settings.idleCompactHours ?? IDLE_COMPACT_DEFAULT_HOURS
   }
 
+  /** The context modules for the settings file (circle-agent bundle/lib/context.js); undefined: the defaults. */
+  agentContext(settings = this.get()): ContextSettings | undefined {
+    return settings.context && Object.keys(settings.context).length > 0 ? settings.context : undefined
+  }
+
   agentHash(settings = this.get()): string {
     const routes = this.agentRoutes(settings)
     const compaction = this.agentCompaction(settings)
-    // Without a compaction point the hash is the routes' alone, as before it existed.
-    const hashed = compaction ? { providers: routes, compaction } : routes
+    const context = this.agentContext(settings)
+    // Without a compaction point or context settings the hash is the routes' alone, as before they existed.
+    const hashed = compaction || context ? { providers: routes, ...(compaction ? { compaction } : {}), ...(context ? { context } : {}) } : routes
     return createHash('sha256').update(JSON.stringify(hashed)).digest('hex').slice(0, 32)
   }
 
@@ -259,6 +268,7 @@ export class ModelSettingsStore {
         ...(current.idleCompactHours !== undefined ? { idleCompactHours: current.idleCompactHours } : {}),
         ...(current.compactModel ? { compactModel: current.compactModel } : {}),
         ...(current.compactDivider !== undefined ? { compactDivider: current.compactDivider } : {}),
+        ...(current.context ? { context: current.context } : {}),
       }
       if (part.model !== undefined) {
         if (typeof part.model !== 'string') throw new Error('model must be "provider/model"')

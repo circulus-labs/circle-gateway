@@ -215,11 +215,15 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         notify('session.status', { sessionId: 'main', status: 'running' })
         if (text === '/compact') {
           // Like dsh-command-compact: older history becomes one summary, no assistant message.
+          // dsh has answered the query by now and compacts in the background.
           state.compacts = (state.compacts ?? 0) + 1
-          event('compaction/start', { compactionId: `c${state.compacts}` })
-          event('compaction/summary', { compactionId: `c${state.compacts}`, summary: 'earlier talk', shadowedSeqs: [1, 2, 3], shadowedTokenCount: 4200 })
-          event('compaction/end', { compactionId: `c${state.compacts}` })
-          notify('session.status', { sessionId: 'main', status: 'idle' })
+          const id = `c${state.compacts}`
+          setTimeout(() => {
+            event('compaction/start', { compactionId: id })
+            event('compaction/summary', { compactionId: id, summary: 'earlier talk', shadowedSeqs: [1, 2, 3], shadowedTokenCount: 4200 })
+            event('compaction/end', { compactionId: id })
+            notify('session.status', { sessionId: 'main', status: 'idle' })
+          }, 30)
           return
         } else if (text === 'long') {
           // A turn long enough that the agent compacts on its own on the way.
@@ -278,6 +282,7 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         state.settingsHash = frame.params.hash
         state.settings = frame.params.providers
         state.compaction = frame.params.compaction
+        state.context = frame.params.context
         if (changed) state.applies += 1
         reply({ changed, restarting: changed })
         if (changed) restart()
@@ -304,6 +309,16 @@ export async function fakeAgent(gw, { token = AGENT_TOKEN, hello, settings = fal
         reply({})
         restart()
         return
+      case 'circle/context.report':
+        if (!settings) break
+        return reply(state.contextReport ?? null)
+      case 'circle/context.memory.get':
+        if (!settings) break
+        return reply({ text: state.memory ?? '' })
+      case 'circle/context.memory.set':
+        if (!settings) break
+        state.memory = frame.params.text
+        return reply({ text: frame.params.text })
       case 'circle/extensions.list':
         if (!extensions) break
         return reply({ extensions: state.extensions })
