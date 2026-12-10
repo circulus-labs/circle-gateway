@@ -37,7 +37,7 @@ test('config.json seeds the settings, hands its keys to the agent, then loses th
     const agent = await fakeAgent(gw, { settings: true })
     await until(() => gw.gateway.conversation.status().state === 'idle')
     assert.equal(agent.state.credentials.OPENAI_API_KEY, SECRET)
-    assert.deepEqual(agent.state.settings, { ollama: { displayName: 'Ollama', api: 'openai-completions', baseURL: 'http://host.docker.internal:11434/v1', models: ['qwen3:8b'] } })
+    assert.deepEqual(agent.state.settings, { ollama: { displayName: 'Ollama', api: 'openai-completions', baseURL: 'http://host.docker.internal:11434/v1', models: [{ id: 'qwen3:8b' }] } })
     assert.deepEqual(lastInit(agent), { cwd: '/workspace', provider: 'openai', model: 'gpt-6-luna', reasoningEffort: 'low', approvalRequests: true, capabilities: { userQuestions: true } })
     await until(() => !('credentials' in JSON.parse(readFileSync(configFile, 'utf8'))))
     assert.equal(JSON.parse(readFileSync(configFile, 'utf8')).model, 'openai/gpt-6-luna')
@@ -224,6 +224,68 @@ test('custom endpoints go to the agent and become models; their keys and others 
   }
 })
 
+test('built-in providers take the user\'s endpoint, retry policy and model list; 获取可用模型 asks the agent', async () => {
+  const gw = await startGateway()
+  try {
+    const agent = await fakeAgent(gw, { settings: true })
+    const { token } = await pair(gw)
+    await until(() => gw.gateway.conversation.status().state === 'idle')
+    let { body } = await api(gw, token, 'GET', '/v1/settings')
+
+    // Only built-in providers take overrides; custom endpoints change through providers.
+    assert.equal((await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, overrides: { ollama: { retry: 'always' } } })).status, 400)
+    assert.equal((await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, overrides: { openai: { retry: 'sometimes' } } })).status, 400)
+
+    const changed = await api(gw, token, 'PATCH', '/v1/settings', {
+      revision: body.revision,
+      overrides: {
+        openai: { baseURL: 'https://proxy.example/v1/', retry: 'always', models: [{ id: 'gpt-6-luna', name: 'Luna' }, { id: 'gpt-7-preview', contextWindow: 200000 }] },
+        deepseek: { retry: 'normal' },
+      },
+    })
+    assert.equal(changed.status, 200)
+    assert.deepEqual(changed.body.overrides.openai.baseURL, 'https://proxy.example/v1')
+    await until(() => agent.state.overrides?.openai && gw.gateway.conversation.status().state === 'idle')
+    assert.deepEqual(Object.keys(agent.state.overrides).sort(), ['deepseek-official', 'openai'], 'keyed by dsh route')
+
+    // The model list replaces the catalog's, keeping its metadata for models it knows.
+    const models = await api(gw, token, 'GET', '/v1/models')
+    const openai = models.body.providers.find(p => p.id === 'openai')
+    assert.equal(openai.overridden, true)
+    assert.equal(openai.baseURL, 'https://api.openai.com/v1', 'the built-in endpoint, for the placeholder')
+    assert.deepEqual(openai.models.map(m => [m.id, m.name, m.efforts ?? null, m.contextWindow ?? null]), [['gpt-6-luna', 'Luna', ['off', 'low', 'medium', 'high'], null], ['gpt-7-preview', 'gpt-7-preview', null, 200000]])
+
+    // Models are checked against the changed list: a dropped one is refused, a listed new one takes any effort.
+    ;({ body } = await api(gw, token, 'GET', '/v1/settings'))
+    assert.equal((await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, model: 'openai/gpt-6.1-terra' })).status, 400)
+    assert.equal((await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, model: 'openai/gpt-7-preview', reasoning: 'max' })).status, 200)
+    await until(() => lastInit(agent)?.model === 'gpt-7-preview' && gw.gateway.conversation.status().state === 'idle')
+
+    // An empty override is the built-in provider again.
+    ;({ body } = await api(gw, token, 'GET', '/v1/settings'))
+    const reset = await api(gw, token, 'PATCH', '/v1/settings', { revision: body.revision, model: 'deepseek/deepseek-flash', reasoning: null, overrides: { openai: null, deepseek: {} } })
+    assert.equal(reset.status, 200)
+    assert.equal(reset.body.overrides, undefined)
+
+    // 获取可用模型: a built-in provider on its own endpoint answers from the catalog, without the agent.
+    const own = await api(gw, token, 'POST', '/v1/models/discover', { provider: 'openai' })
+    assert.deepEqual(own.body.models.map(m => m.id), ['gpt-6-luna', 'gpt-6.1-terra'])
+    assert.equal(agent.state.discovered, undefined)
+    // Another endpoint is asked by the agent, with the draft's key (never logged) or the stored one.
+    const asked = await api(gw, token, 'POST', '/v1/models/discover', { provider: 'openai', baseURL: 'https://proxy.example/v1', key: SECRET })
+    assert.deepEqual(asked.body.models, [{ id: 'listed-a' }, { id: 'listed-b', contextWindow: 32000 }])
+    assert.deepEqual(agent.state.discovered, { api: 'openai-responses', baseURL: 'https://proxy.example/v1', keyName: 'OPENAI_API_KEY', withKey: true })
+    await api(gw, token, 'POST', '/v1/models/discover', { api: 'anthropic-messages', baseURL: 'http://host.docker.internal:8080/v1' })
+    assert.deepEqual(agent.state.discovered, { api: 'anthropic-messages', baseURL: 'http://host.docker.internal:8080/v1', withKey: false })
+    assert.equal((await api(gw, token, 'POST', '/v1/models/discover', { baseURL: 'http://unreachable.example/v1' })).status, 502)
+    assert.equal((await api(gw, token, 'POST', '/v1/models/discover', {})).status, 400)
+    assert.equal((await api(gw, token, 'POST', '/v1/models/discover', { baseURL: 'http://x/v1', key: 'has space' })).status, 400)
+    assert.ok(!gw.lines.join('\n').includes(SECRET))
+  } finally {
+    await gw.stop()
+  }
+})
+
 test('a model the agent refuses rolls back to the last one that worked', async () => {
   const gw = await startGateway()
   try {
@@ -306,6 +368,19 @@ test('when to compact the conversation: one of the fixed points, sent to the age
     assert.equal(reset.status, 200)
     assert.equal(reset.body.compactAt, undefined)
     await until(() => agent.state.applies === applies + 1 && agent.state.compaction === undefined)
+  } finally {
+    await gw.stop()
+  }
+})
+
+test('custom providers saved with plain-string model lists come back as model entries', async () => {
+  const gw = await startGateway()
+  try {
+    gw.store.setMeta('model_settings', JSON.stringify({ revision: 3, model: 'qwen/qwen-plus', providers: { qwen: { name: 'Qwen', api: 'openai-completions', baseURL: 'https://dashscope.example/v1', models: ['qwen-plus', 'qwen-max'], requiresKey: true } } }))
+    const { token } = await pair(gw)
+    const { status, body } = await api(gw, token, 'GET', '/v1/settings')
+    assert.equal(status, 200)
+    assert.deepEqual(body.providers.qwen.models, [{ id: 'qwen-plus' }, { id: 'qwen-max' }])
   } finally {
     await gw.stop()
   }
